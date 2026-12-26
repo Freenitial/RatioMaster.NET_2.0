@@ -4,12 +4,15 @@ using System.Globalization;
 using System.Text;
 using RatioMaster.Localization;
 
-/// <summary>Reads one complete HTTP/1.x message with bounded headers, body and chunk framing.</summary>
+/// <summary>
+/// Reads one complete HTTP/1.x message with bounded headers and body. As tolerant as the clients' own HTTP code:
+/// trackers are often small scripts behind old servers. Only what makes the body itself uncertain is an error.
+/// </summary>
 internal static class HttpResponseReader
 {
     internal const int MaxHeaderBytes = 64 * 1024;
     internal const int MaxProxyHeaderBytes = 8 * 1024;
-    private const int MaxLineBytes = 8 * 1024;
+    private const int MaxChunkLineBytes = 8 * 1024;
     private const int MaxInformationalResponses = 16;
 
     internal sealed record Message(string Headers, int StatusCode, Dictionary<string, string> Fields, byte[] Body);
@@ -22,12 +25,10 @@ internal static class HttpResponseReader
 
         bool hasLength = head.Fields.TryGetValue("Content-Length", out string? lengthText);
         bool hasTransfer = head.Fields.TryGetValue("Transfer-Encoding", out string? transfer);
-        if (hasTransfer && hasLength)
-            throw new IOException(Strings.HttpTrackerResponseContainsBothTransfer);
-
         byte[] body;
         if (hasTransfer)
         {
+            // Chunk framing overrides a Content-Length sent beside it (RFC 9112, section 6.3).
             if (!string.Equals(transfer, "chunked", StringComparison.OrdinalIgnoreCase))
                 throw new IOException(Strings.HttpUnsupportedTransferCoding(transfer ?? string.Empty));
             body = await ReadChunksAsync(reader, ct).ConfigureAwait(false);
@@ -68,23 +69,20 @@ internal static class HttpResponseReader
         int initialRemaining = reader.Remaining;
         for (int count = 0; count <= MaxInformationalResponses; count++)
         {
-            string statusLine = await ReadHeaderLineAsync(reader, initialRemaining, limit, ct).ConfigureAwait(false);
+            string statusLine = Printable(await ReadHeaderLineAsync(reader, initialRemaining, limit, ct).ConfigureAwait(false));
             int status = ParseStatusLine(statusLine);
             StringBuilder text = new(statusLine);
             Dictionary<string, string> fields = new(StringComparer.OrdinalIgnoreCase);
             while (true)
             {
-                string line = await ReadHeaderLineAsync(reader, initialRemaining, limit, ct).ConfigureAwait(false);
+                string line = Printable(await ReadHeaderLineAsync(reader, initialRemaining, limit, ct).ConfigureAwait(false));
                 if (line.Length == 0) break;
-                (string name, string value) = ParseField(line);
-                if (fields.TryGetValue(name, out string? old))
-                {
-                    if (name.Equals("Location", StringComparison.OrdinalIgnoreCase))
-                        throw new IOException(Strings.HttpTrackerResponseContainsMultipleRedirect);
-                    fields[name] = old + ", " + value;
-                }
-                else fields.Add(name, value);
                 text.Append("\r\n").Append(line);
+
+                // Like curl, a line that is no header is skipped, and the first of several redirections is followed.
+                if (!TryParseField(line, out string name, out string value)) continue;
+                if (!fields.TryAdd(name, value) && !name.Equals("Location", StringComparison.OrdinalIgnoreCase))
+                    fields[name] += ", " + value;
             }
             if (status == 101) throw new IOException(Strings.HttpProtocolSwitchingUnsupported);
             if (status >= 200) return new(text.ToString(), status, fields, []);
@@ -96,27 +94,29 @@ internal static class HttpResponseReader
     {
         int allowed = limit - (initialRemaining - reader.Remaining);
         if (allowed < 2) throw new IOException(Strings.HttpResponseHeadersExceedSize);
-        return await reader.ReadLineAsync(Math.Min(MaxLineBytes, allowed), ct).ConfigureAwait(false);
+        return await reader.ReadLineAsync(allowed, ct).ConfigureAwait(false);
     }
+
+    /// <summary>Headers are shown in the terminal: control characters must not reach it.</summary>
+    private static string Printable(string line) =>
+        line.Any(char.IsControl) ? string.Concat(line.Select(c => char.IsControl(c) ? ' ' : c)) : line;
 
     internal static int ParseStatusLine(string line)
     {
-        if (line.Length < 12 || !(line.StartsWith("HTTP/1.0 ", StringComparison.Ordinal)
-                || line.StartsWith("HTTP/1.1 ", StringComparison.Ordinal))
+        if (line.Length < 12 || !line.StartsWith("HTTP/1.", StringComparison.Ordinal) || !char.IsAsciiDigit(line[7]) || line[8] != ' '
             || (line.Length > 12 && line[12] != ' ')
             || !int.TryParse(line.AsSpan(9, 3), NumberStyles.None, CultureInfo.InvariantCulture, out int status)
-            || status is < 100 or > 599 || line.Any(c => c < 32 && c != '\t'))
+            || status is < 100 or > 599)
             throw new IOException(Strings.HttpInvalidResponseStatusLine);
         return status;
     }
 
-    internal static (string Name, string Value) ParseField(string line)
+    internal static bool TryParseField(string line, out string name, out string value)
     {
         int colon = line.IndexOf(':');
-        if (colon <= 0 || !line.AsSpan(0, colon).ToArray().All(IsToken)
-            || line.AsSpan(colon + 1).ToArray().Any(c => (c < 32 && c != '\t') || c == 127))
-            throw new IOException(Strings.HttpInvalidResponseHeaderField);
-        return (line[..colon], line[(colon + 1)..].Trim(' ', '\t'));
+        name = colon > 0 ? line[..colon] : string.Empty;
+        value = colon > 0 ? line[(colon + 1)..].Trim(' ', '\t') : string.Empty;
+        return name.Length > 0 && name.All(IsToken) && !value.Any(c => (c < 32 && c != '\t') || c == 127);
     }
 
     private static bool IsToken(char c) => char.IsAsciiLetterOrDigit(c) || "!#$%&'*+-.^_`|~".Contains(c);
@@ -127,28 +127,16 @@ internal static class HttpResponseReader
         byte[] buffer = new byte[16 * 1024];
         while (true)
         {
-            string line = await reader.ReadLineAsync(MaxLineBytes, ct).ConfigureAwait(false);
-            int extension = line.IndexOf(';');
-            string size = extension < 0 ? line : line[..extension];
-            if (size.Length == 0 || size.Any(c => !char.IsAsciiHexDigit(c))
-                || !ulong.TryParse(size, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out ulong length))
+            // Extensions after the size are optional and none is defined for trackers (RFC 9112, section 7.1.1).
+            string size = (await reader.ReadLineAsync(MaxChunkLineBytes, ct).ConfigureAwait(false)).Split(';')[0].Trim();
+            if (!ulong.TryParse(size, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out ulong length))
                 throw new IOException(Strings.HttpInvalidChunkSize);
-            if (extension >= 0) ValidateChunkExtensions(line.AsSpan(extension));
             if (length == 0)
             {
-                int before = reader.Remaining;
-                while (true)
-                {
-                    int allowed = 16 * 1024 - (before - reader.Remaining);
-                    if (allowed < 2) throw new IOException(Strings.HttpChunkTrailersExceedSize);
-                    string trailer = await reader.ReadLineAsync(Math.Min(MaxLineBytes, allowed), ct).ConfigureAwait(false);
-                    if (trailer.Length == 0) return output.ToArray();
-                    (string name, _) = ParseField(trailer);
-                    if (name.Equals("Content-Length", StringComparison.OrdinalIgnoreCase)
-                        || name.Equals("Transfer-Encoding", StringComparison.OrdinalIgnoreCase)
-                        || name.Equals("Content-Encoding", StringComparison.OrdinalIgnoreCase))
-                        throw new IOException(Strings.HttpTrailerAttemptsChangeResponse);
-                }
+                // The body is complete. Trailers carry nothing useful, and some servers close without ending them.
+                try { while ((await reader.ReadLineAsync(MaxChunkLineBytes, ct).ConfigureAwait(false)).Length > 0) { } }
+                catch (EndOfStreamException) { }
+                return output.ToArray();
             }
             if (length > (ulong)reader.Remaining || length > (ulong)(TrackerResponse.MaxBodyBytes - output.Length))
                 throw new IOException(Strings.HttpResponseTooLarge);
@@ -160,52 +148,8 @@ internal static class HttpResponseReader
                 output.Write(buffer, 0, take);
                 remaining -= take;
             }
-            if (await reader.ReadByteAsync(ct).ConfigureAwait(false) != '\r'
-                || await reader.ReadByteAsync(ct).ConfigureAwait(false) != '\n')
+            if ((await reader.ReadLineAsync(MaxChunkLineBytes, ct).ConfigureAwait(false)).Length > 0)
                 throw new IOException(Strings.HttpChunkDataMissingCrlf);
-        }
-    }
-
-    private static void ValidateChunkExtensions(ReadOnlySpan<char> value)
-    {
-        int i = 0;
-        while (i < value.Length)
-        {
-            while (i < value.Length && value[i] is ' ' or '\t') i++;
-            if (i == value.Length || value[i++] != ';') throw new IOException(Strings.HttpInvalidChunkExtension);
-            while (i < value.Length && value[i] is ' ' or '\t') i++;
-            int start = i;
-            while (i < value.Length && IsToken(value[i])) i++;
-            if (i == start) throw new IOException(Strings.HttpInvalidChunkExtensionName);
-            while (i < value.Length && value[i] is ' ' or '\t') i++;
-            if (i < value.Length && value[i] == '=')
-            {
-                i++;
-                while (i < value.Length && value[i] is ' ' or '\t') i++;
-                if (i < value.Length && value[i] == '"')
-                {
-                    i++;
-                    bool closed = false;
-                    while (i < value.Length)
-                    {
-                        char c = value[i++];
-                        if (c == '"') { closed = true; break; }
-                        if (c == '\\')
-                        {
-                            if (i == value.Length) break;
-                            c = value[i++];
-                        }
-                        if ((c < 32 && c != '\t') || c == 127) throw new IOException(Strings.HttpInvalidChunkExtensionValue);
-                    }
-                    if (!closed) throw new IOException(Strings.HttpUnterminatedChunkExtensionValue);
-                }
-                else
-                {
-                    start = i;
-                    while (i < value.Length && IsToken(value[i])) i++;
-                    if (i == start) throw new IOException(Strings.HttpInvalidChunkExtensionValue);
-                }
-            }
         }
     }
 
@@ -216,36 +160,31 @@ internal static class HttpResponseReader
         private int end;
         internal int Remaining { get; private set; } = byteLimit;
 
+        /// <summary>Copies what is at hand, or what the next read brings; 0 at the end of the stream.</summary>
         internal async ValueTask<int> ReadAsync(Memory<byte> destination, CancellationToken ct)
         {
-            ct.ThrowIfCancellationRequested();
-            if (destination.Length == 0) return 0;
-            if (start == end)
-            {
-                end = await stream.ReadAsync(buffer.AsMemory(0, Math.Min(buffer.Length, Remaining + 1)), ct).ConfigureAwait(false);
-                start = 0;
-                if (end == 0) return 0;
-            }
+            if (destination.IsEmpty || !await FillAsync(ct).ConfigureAwait(false)) return 0;
             int count = Math.Min(destination.Length, end - start);
-            if (count > Remaining) throw new IOException(Strings.HttpResponseExceedsReceiveLimit);
-            buffer.AsMemory(start, count).CopyTo(destination);
-            start += count;
-            Remaining -= count;
+            Consume(count);
+            buffer.AsMemory(start - count, count).CopyTo(destination);
             return count;
         }
 
-        internal async ValueTask<int> ReadByteAsync(CancellationToken ct)
+        /// <summary>One byte over the limit is asked for, to tell a body that ends there from a longer one.</summary>
+        private async ValueTask<bool> FillAsync(CancellationToken ct)
         {
             ct.ThrowIfCancellationRequested();
-            if (start == end)
-            {
-                end = await stream.ReadAsync(buffer.AsMemory(0, Math.Min(buffer.Length, Remaining + 1)), ct).ConfigureAwait(false);
-                start = 0;
-                if (end == 0) throw new EndOfStreamException(Strings.HttpTruncatedResponse);
-            }
-            if (Remaining == 0) throw new IOException(Strings.HttpResponseExceedsReceiveLimit);
-            Remaining--;
-            return buffer[start++];
+            if (start < end) return true;
+            start = 0;
+            end = await stream.ReadAsync(buffer.AsMemory(0, Math.Min(buffer.Length, Remaining + 1)), ct).ConfigureAwait(false);
+            return end > 0;
+        }
+
+        private void Consume(int count)
+        {
+            if (count > Remaining) throw new IOException(Strings.HttpResponseExceedsReceiveLimit);
+            start += count;
+            Remaining -= count;
         }
 
         internal async ValueTask ReadExactlyAsync(Memory<byte> destination, CancellationToken ct)
@@ -259,22 +198,21 @@ internal static class HttpResponseReader
             }
         }
 
+        /// <summary>A line ends with LF; the CR before it is optional.</summary>
         internal async Task<string> ReadLineAsync(int limit, CancellationToken ct)
         {
-            using MemoryStream line = new();
-            while (line.Length + 2 <= limit)
+            StringBuilder line = new();
+            while (true)
             {
-                int value = await ReadByteAsync(ct).ConfigureAwait(false);
-                if (value == '\r')
-                {
-                    if (await ReadByteAsync(ct).ConfigureAwait(false) != '\n')
-                        throw new IOException(Strings.HttpInvalidLineTerminator);
-                    return Encoding.Latin1.GetString(line.GetBuffer(), 0, (int)line.Length);
-                }
-                if (value == '\n') throw new IOException(Strings.HttpLinesEndCrlf);
-                line.WriteByte((byte)value);
+                if (!await FillAsync(ct).ConfigureAwait(false)) throw new EndOfStreamException(Strings.HttpTruncatedResponse);
+                int length = buffer.AsSpan(start, end - start).IndexOf((byte)'\n');
+                bool complete = length >= 0;
+                if (!complete) length = end - start;
+                if (line.Length + length >= limit) throw new IOException(Strings.HttpResponseLineExceedsSize);
+                line.Append(Encoding.Latin1.GetString(buffer, start, length));
+                Consume(complete ? length + 1 : length);
+                if (complete) return line.ToString().TrimEnd('\r');
             }
-            throw new IOException(Strings.HttpResponseLineExceedsSize);
         }
     }
 }

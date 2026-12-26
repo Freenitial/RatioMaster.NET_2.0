@@ -6,16 +6,16 @@ using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Text;
-using RatioMaster.Models;
 using RatioMaster.Localization;
+using RatioMaster.Models;
 
 /// <summary>Bounded HTTP tracker transport preserving escaped request targets and explicit proxy routing.</summary>
 internal sealed class TrackerClient(ProxyConfig proxy, Action<string> log)
 {
     private const int MaxRedirects = 5;
     private const int MaxConnectAttempts = 5;
-    private static readonly Encoding Latin1 = Encoding.Latin1;
-    private static readonly Encoding Utf8 = new UTF8Encoding(false, true);
+    private static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(5);
+
     internal TimeSpan RequestTimeout { get; init; } = TimeSpan.FromSeconds(30);
 
     internal async Task<TrackerResponse?> RequestAsync(string url, ClientProfile client, CancellationToken ct)
@@ -26,7 +26,7 @@ internal sealed class TrackerClient(ProxyConfig proxy, Action<string> log)
         {
             for (int redirect = 0; ; redirect++)
             {
-                if (!TryParseUrl(url, out string scheme, out string host, out int port, out string pathAndQuery))
+                if (!TrackerUrl.TryParse(url, out string scheme, out string host, out int port, out string pathAndQuery))
                     throw new IOException(Strings.HttpInvalidTrackerUrl);
                 CancellationToken ioCt = deadline.Token;
                 bool https = scheme == "https";
@@ -38,17 +38,17 @@ internal sealed class TrackerClient(ProxyConfig proxy, Action<string> log)
                 if (tls is not null)
                     await tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions { TargetHost = host }, ioCt).ConfigureAwait(false);
 
-                string request = BuildRequest(pathAndQuery, Authority(host, port, https ? 443 : 80), client);
+                string request = BuildRequest(pathAndQuery, TrackerUrl.Authority(host, port, https ? 443 : 80), client);
                 log(Strings.LogSendingRequest);
                 log(request);
-                await stream.WriteAsync(Latin1.GetBytes(request), ioCt).ConfigureAwait(false);
+                await stream.WriteAsync(Encoding.Latin1.GetBytes(request), ioCt).ConfigureAwait(false);
                 await stream.FlushAsync(ioCt).ConfigureAwait(false);
                 TrackerResponse response = new(await HttpResponseReader.ReadAsync(stream, ioCt).ConfigureAwait(false), ioCt);
                 if (response.DoRedirect)
                 {
                     if (redirect >= MaxRedirects) throw new IOException(Strings.HttpTooManyRedirects);
-                    string destination = ResolveRedirect(url, response.RedirectionUrl);
-                    if (!TryParseUrl(destination, out string nextScheme, out _, out _, out _))
+                    string destination = TrackerUrl.ResolveRedirect(url, response.RedirectionUrl);
+                    if (!TrackerUrl.TryParse(destination, out string nextScheme, out _, out _, out _))
                         throw new IOException(Strings.HttpInvalidTrackerRedirectDestination);
                     if (https && nextScheme == "http")
                         throw new IOException(Strings.HttpInsecureRedirectRefused);
@@ -88,7 +88,7 @@ internal sealed class TrackerClient(ProxyConfig proxy, Action<string> log)
         int hostCount = 0;
         foreach (string line in headers.Split("\r\n", StringSplitOptions.None))
         {
-            (string name, _) = HttpResponseReader.ParseField(line);
+            if (!HttpResponseReader.TryParseField(line, out string name, out _)) throw new IOException(Strings.HttpInvalidResponseHeaderField);
             if (line.Any(c => c > 255)) throw new IOException(Strings.HttpHeadersNotLatin1);
             if (name.Equals("Host", StringComparison.OrdinalIgnoreCase)) hostCount++;
             if (name.Equals("Content-Length", StringComparison.OrdinalIgnoreCase)
@@ -99,28 +99,19 @@ internal sealed class TrackerClient(ProxyConfig proxy, Action<string> log)
         return $"GET {EncodeTarget(target)} {client.HttpProtocol}\r\n{headers}\r\n\r\n";
     }
 
+    /// <summary>A socket whose next bytes go to the tracker, whether directly or through the proxy.</summary>
     private async Task<Socket> ConnectAsync(string host, int port, CancellationToken ct)
     {
-        bool throughProxy = proxy.Kind != ProxyKind.None;
-        if (!Enum.IsDefined(proxy.Kind)) throw new IOException(Strings.HttpUnknownProxyType);
-        string firstHost = throughProxy ? proxy.Host.Trim().Trim('[', ']') : host;
-        int firstPort = throughProxy ? proxy.Port : port;
+        bool direct = proxy.Kind == ProxyKind.None;
+        string firstHost = direct ? host : proxy.Host.Trim().Trim('[', ']');
+        int firstPort = direct ? port : proxy.Port;
         if (string.IsNullOrWhiteSpace(firstHost) || firstPort is < 1 or > 65535)
             throw new IOException(Strings.HttpInvalidProxyTrackerEndpoint);
         Socket socket = await ConnectFirstHopAsync(firstHost, firstPort, ct).ConfigureAwait(false);
         try
         {
-            if (throughProxy)
-            {
-                using NetworkStream stream = new(socket, ownsSocket: false);
-                switch (proxy.Kind)
-                {
-                    case ProxyKind.HttpConnect: await HttpConnectAsync(stream, host, port, ct).ConfigureAwait(false); break;
-                    case ProxyKind.Socks4: await Socks4Async(stream, host, port, false, ct).ConfigureAwait(false); break;
-                    case ProxyKind.Socks4a: await Socks4Async(stream, host, port, true, ct).ConfigureAwait(false); break;
-                    case ProxyKind.Socks5: await Socks5Async(stream, host, port, ct).ConfigureAwait(false); break;
-                }
-            }
+            using NetworkStream stream = new(socket, ownsSocket: false);
+            await ProxyTunnel.OpenAsync(stream, proxy, host, port, ct).ConfigureAwait(false);
             return socket;
         }
         catch { socket.Dispose(); throw; }
@@ -133,34 +124,32 @@ internal sealed class TrackerClient(ProxyConfig proxy, Action<string> log)
         addresses = addresses.Where(a => a.AddressFamily == AddressFamily.InterNetwork
             || (Socket.OSSupportsIPv6 && a.AddressFamily == AddressFamily.InterNetworkV6)).Distinct().ToArray();
         if (addresses.Length == 0) throw new IOException(Strings.HttpNoSupportedAddress);
-        // The shared request deadline bounds DNS and every connection attempt together.
+        // Every address is tried, a lone one twice; the shared request deadline bounds DNS and all attempts together.
         Exception? last = null;
-        for (int attempt = 0; attempt < MaxConnectAttempts; attempt++)
+        int attempts = Math.Clamp(addresses.Length, 2, MaxConnectAttempts);
+        for (int attempt = 0; attempt < attempts; attempt++)
         {
             ct.ThrowIfCancellationRequested();
             IPAddress address = addresses[attempt % addresses.Length];
             using CancellationTokenSource connectDeadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            connectDeadline.CancelAfter(TimeSpan.FromSeconds(5));
+            connectDeadline.CancelAfter(ConnectTimeout);
             Socket socket = new(address.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
             try
             {
                 await socket.ConnectAsync(new IPEndPoint(address, port), connectDeadline.Token).ConfigureAwait(false);
                 return socket;
             }
-            catch (OperationCanceledException ex) when (!ct.IsCancellationRequested)
+            catch (Exception ex)
             {
                 socket.Dispose();
+                bool retry = ex is OperationCanceledException ? !ct.IsCancellationRequested
+                    : ex is SocketException { SocketErrorCode: var error } && IsTransientConnectError(error);
+                if (!retry) throw;
                 last = ex;
             }
-            catch (SocketException ex) when (IsTransientConnectError(ex.SocketErrorCode))
-            {
-                socket.Dispose();
-                last = ex;
-            }
-            catch { socket.Dispose(); throw; }
-            if (attempt + 1 < MaxConnectAttempts) log(Strings.LogConnectRetry(attempt + 1));
+            if (attempt + 1 < attempts) log(Strings.LogConnectRetry(attempt + 1));
         }
-        throw new IOException(Strings.HttpConnectAttemptsExhausted(MaxConnectAttempts), last);
+        throw new IOException(Strings.HttpConnectAttemptsExhausted(attempts), last);
     }
 
     private static bool IsTransientConnectError(SocketError error) => error is
@@ -168,201 +157,15 @@ internal sealed class TrackerClient(ProxyConfig proxy, Action<string> log)
         or SocketError.TimedOut or SocketError.HostUnreachable or SocketError.NetworkUnreachable
         or SocketError.NetworkDown or SocketError.TryAgain or SocketError.AddressNotAvailable;
 
-    private async Task HttpConnectAsync(Stream stream, string host, int port, CancellationToken ct)
-    {
-        string authority = Authority(host, port);
-        StringBuilder request = new($"CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
-        if (proxy.User.Length > 0)
-        {
-            if (proxy.User.Contains(':')) throw new IOException(Strings.HttpProxyUsernameHasColon);
-            string token = Convert.ToBase64String(Utf8.GetBytes(proxy.User + ":" + proxy.Password));
-            request.Append("Proxy-Authorization: Basic ").Append(token).Append("\r\n");
-        }
-        request.Append("\r\n");
-        if (request.Length > HttpResponseReader.MaxProxyHeaderBytes)
-            throw new IOException(Strings.HttpProxyCredentialsExceedRequest);
-        await stream.WriteAsync(Latin1.GetBytes(request.ToString()), ct).ConfigureAwait(false);
-        HttpResponseReader.Message response = await HttpResponseReader.ReadConnectHeadersAsync(stream, ct).ConfigureAwait(false);
-        if (response.StatusCode is < 200 or >= 300)
-            throw new IOException(Strings.HttpProxyTunnelRefused(response.StatusCode));
-    }
-
-    private async Task Socks4Async(Stream stream, string host, int port, bool remotely, CancellationToken ct)
-    {
-        bool literal = IPAddress.TryParse(host, out IPAddress? address);
-        bool domain = remotely && !literal;
-        if (!domain)
-        {
-            if (!literal)
-                address = (await Dns.GetHostAddressesAsync(host, AddressFamily.InterNetwork, ct).ConfigureAwait(false)).FirstOrDefault();
-            if (address is null || address.AddressFamily != AddressFamily.InterNetwork)
-                throw new IOException(Strings.HttpSocks4RequiresIpv4);
-        }
-        byte[] user = Utf8.GetBytes(proxy.User);
-        if (user.Length > 255 || user.Contains((byte)0)) throw new IOException(Strings.HttpInvalidSocks4UserId);
-        byte[] domainBytes = domain ? DomainBytes(host) : [];
-        using MemoryStream request = new();
-        request.Write([4, 1, (byte)(port >> 8), (byte)port]);
-        request.Write(domain ? [0, 0, 0, 1] : address!.GetAddressBytes());
-        request.Write(user);
-        request.WriteByte(0);
-        if (domain) { request.Write(domainBytes); request.WriteByte(0); }
-        await stream.WriteAsync(request.ToArray(), ct).ConfigureAwait(false);
-        byte[] response = new byte[8];
-        await stream.ReadExactlyAsync(response, ct).ConfigureAwait(false);
-        if (response[0] != 0 || response[1] != 0x5A)
-            throw new IOException(Strings.HttpSocks4Refused(response[0], response[1].ToString("X2", CultureInfo.InvariantCulture)));
-    }
-
-    private async Task Socks5Async(Stream stream, string host, int port, CancellationToken ct)
-    {
-        bool credentials = proxy.User.Length > 0;
-        byte[] user = credentials ? Utf8.GetBytes(proxy.User) : [];
-        byte[] password = credentials ? Utf8.GetBytes(proxy.Password) : [];
-        if (credentials && (user.Length is < 1 or > 255 || password.Length is < 1 or > 255))
-            throw new IOException(Strings.HttpSocks5CredentialsLength);
-        await stream.WriteAsync(credentials ? new byte[] { 5, 2, 0, 2 } : [5, 1, 0], ct).ConfigureAwait(false);
-        byte[] method = new byte[2];
-        await stream.ReadExactlyAsync(method, ct).ConfigureAwait(false);
-        if (method[0] != 5 || (method[1] != 0 && !(method[1] == 2 && credentials)))
-            throw new IOException(Strings.HttpSocks5ProxySelectedInvalidUnoffered);
-        if (method[1] == 2)
-        {
-            using MemoryStream authentication = new();
-            authentication.Write([1, (byte)user.Length]);
-            authentication.Write(user);
-            authentication.WriteByte((byte)password.Length);
-            authentication.Write(password);
-            await stream.WriteAsync(authentication.ToArray(), ct).ConfigureAwait(false);
-            byte[] result = new byte[2];
-            await stream.ReadExactlyAsync(result, ct).ConfigureAwait(false);
-            if (result[0] != 1 || result[1] != 0) throw new IOException(Strings.HttpSocks5AuthenticationFailedReturnedInvalid);
-        }
-        using MemoryStream request = new();
-        request.Write([5, 1, 0]);
-        if (IPAddress.TryParse(host, out IPAddress? address))
-        {
-            if (address.IsIPv4MappedToIPv6) address = address.MapToIPv4();
-            request.WriteByte(address.AddressFamily == AddressFamily.InterNetwork ? (byte)1 : (byte)4);
-            request.Write(address.GetAddressBytes());
-        }
-        else
-        {
-            byte[] domain = DomainBytes(host);
-            request.Write([3, (byte)domain.Length]);
-            request.Write(domain);
-        }
-        request.Write([(byte)(port >> 8), (byte)port]);
-        await stream.WriteAsync(request.ToArray(), ct).ConfigureAwait(false);
-        byte[] head = new byte[4];
-        await stream.ReadExactlyAsync(head, ct).ConfigureAwait(false);
-        if (head[0] != 5 || head[2] != 0) throw new IOException(Strings.HttpInvalidSocks5ConnectResponse);
-        if (head[1] != 0) throw new IOException(Strings.HttpSocks5Refused(head[1].ToString("X2", CultureInfo.InvariantCulture)));
-        int length = head[3] switch
-        {
-            1 => 4, 4 => 16, 3 => -1,
-            _ => throw new IOException(Strings.HttpSocks5ProxyReturnedUnknownAddress),
-        };
-        if (length < 0)
-        {
-            byte[] count = new byte[1];
-            await stream.ReadExactlyAsync(count, ct).ConfigureAwait(false);
-            length = count[0];
-            if (length == 0) throw new IOException(Strings.HttpSocks5ProxyReturnedEmptyBound);
-        }
-        await stream.ReadExactlyAsync(new byte[length + 2], ct).ConfigureAwait(false);
-    }
-
-    private static byte[] DomainBytes(string host)
-    {
-        string ascii = new IdnMapping().GetAscii(host);
-        byte[] bytes = Encoding.ASCII.GetBytes(ascii);
-        if (bytes.Length is < 1 or > 255 || ascii.Any(c => c <= 32 || c >= 127))
-            throw new IOException(Strings.HttpSocksHostnameLength);
-        return bytes;
-    }
-
-    internal static string Authority(string host, int port, int defaultPort = -1) =>
-        (host.Contains(':') ? "[" + host + "]" : host) + (port == defaultPort ? string.Empty : ":" + port.ToString(CultureInfo.InvariantCulture));
-
-    internal static bool TryParseUrl(string url, out string scheme, out string host, out int port, out string pathAndQuery)
-    {
-        scheme = host = string.Empty;
-        port = 0;
-        pathAndQuery = "/";
-        if (url.Any(c => char.IsControl(c) || char.IsWhiteSpace(c)) || url.Contains('\\')
-            || !Uri.TryCreate(url, UriKind.Absolute, out Uri? parsed) || parsed.Scheme is not ("http" or "https")
-            || parsed.UserInfo.Length > 0 || parsed.Port is < 1 or > 65535) return false;
-        scheme = parsed.Scheme;
-        host = parsed.IdnHost.Trim('[', ']');
-        port = parsed.Port;
-        int start = url.IndexOf("://", StringComparison.Ordinal);
-        if (start < 0) return false;
-        int end = url.IndexOfAny(['/', '?', '#'], start + 3);
-        if (end >= 0)
-        {
-            pathAndQuery = StripFragment(url[end..]);
-            if (!pathAndQuery.StartsWith('/')) pathAndQuery = "/" + pathAndQuery;
-        }
-        return host.Length > 0;
-    }
-
+    /// <summary>Bytes outside ASCII are percent-encoded; everything else goes out as the torrent wrote it.</summary>
     private static string EncodeTarget(string value)
     {
         StringBuilder encoded = new();
-        foreach (byte b in Utf8.GetBytes(value))
+        foreach (byte b in Encoding.UTF8.GetBytes(value))
         {
             if (b >= 128) encoded.Append('%').Append(b.ToString("X2", CultureInfo.InvariantCulture));
             else encoded.Append((char)b);
         }
         return encoded.ToString();
-    }
-
-    /// <summary>Resolves relative references without re-escaping percent sequences or reordering queries.</summary>
-    internal static string ResolveRedirect(string current, string location)
-    {
-        if (location.Any(c => char.IsWhiteSpace(c) || char.IsControl(c)) || location.Contains('\\'))
-            throw new IOException(Strings.HttpInvalidCharactersTrackerRedirect);
-        string reference = StripFragment(location);
-        if (Uri.TryCreate(reference, UriKind.Absolute, out Uri? absolute)
-            && absolute.Scheme is "http" or "https") return reference;
-        int schemeEnd = current.IndexOf("://", StringComparison.Ordinal);
-        if (reference.StartsWith("//", StringComparison.Ordinal)) return current[..(schemeEnd + 1)] + reference;
-        int authorityEnd = current.IndexOfAny(['/', '?', '#'], schemeEnd + 3);
-        string origin = authorityEnd < 0 ? current : current[..authorityEnd];
-        if (!TryParseUrl(current, out _, out _, out _, out string originalTarget)) throw new IOException(Strings.HttpInvalidRedirectBaseUrl);
-        if (reference.Length == 0) return origin + originalTarget;
-        int query = originalTarget.IndexOf('?');
-        string path = query < 0 ? originalTarget : originalTarget[..query];
-        if (reference[0] == '?') return origin + path + reference;
-        int colon = reference.IndexOf(':');
-        int slash = reference.IndexOfAny(['/', '?']);
-        if (colon >= 0 && (slash < 0 || colon < slash)) throw new IOException(Strings.HttpUnsupportedTrackerRedirectProtocol);
-        string target = reference[0] == '/' ? reference : path[..(path.LastIndexOf('/') + 1)] + reference;
-        query = target.IndexOf('?');
-        string suffix = query < 0 ? string.Empty : target[query..];
-        string targetPath = query < 0 ? target : target[..query];
-        List<string> segments = [];
-        string[] parts = targetPath.Split('/');
-        for (int i = 1; i < parts.Length; i++)
-        {
-            if (parts[i] == "..")
-            {
-                if (segments.Count > 0) segments.RemoveAt(segments.Count - 1);
-                if (i == parts.Length - 1) segments.Add(string.Empty);
-            }
-            else if (parts[i] == ".")
-            {
-                if (i == parts.Length - 1) segments.Add(string.Empty);
-            }
-            else segments.Add(parts[i]);
-        }
-        return origin + "/" + string.Join('/', segments) + suffix;
-    }
-
-    private static string StripFragment(string value)
-    {
-        int fragment = value.IndexOf('#');
-        return fragment < 0 ? value : value[..fragment];
     }
 }

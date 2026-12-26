@@ -1,84 +1,97 @@
 # Changelog
 
+## 2.4.0
+
+- **Upstream** - thanks to [NikolayIT](https://github.com/NikolayIT/RatioMaster.NET): recent updates from og software are taken into account.
+- **Shutdown and sleep** - Windows can shut down without being blocked: sessions are saved and stopped first. Nothing is counted while the computer sleeps.
+- **Torrents** - more valid files are accepted, and a tab keeps working after its `.torrent` is moved or deleted.
+- **Trackers** - failed announces are retried less and less often, imperfect answers are tolerated, and the upload pauses when this download is the only leecher.
+- **Client profiles** - add qBittorrent 5.3.1 (default) and Transmission 4.1.5.
+- **Interface** - the mouse wheel scrolls smoothly and no longer changes a closed list, shortcuts work as soon as the window opens, Ctrl+Tab changes tab, START is always blue, and an idle window no longer uses the processor.
+- **Phones and small windows** - the layout adapts to the width, so labels and fields no longer overlap, in every language.
+- **Reliability** - a damaged session file is kept aside, invalid numbers are refused before the start, and unexpected errors go to `errors.log`.
+- **macOS** - Command shortcuts, application menu, and `.torrent` files opened from the Finder.
+- **Dependencies** - .NET 11 final, Avalonia 12.1.6.
+
 ## 2.3.0
 
-- **Languages** — the interface is available in 42 languages. It follows the system language and can be changed in the ⓘ panel; Arabic, Hebrew and Persian are laid out right to left.
-- **Ports and peers** — tabs of one client share its listening port, drawn from that client's usual range and kept between launches. Incoming connections, including encrypted ones, are answered as that client would.
-- **Client profiles** — add qBittorrent 5.2.4 (default), Transmission 4.1.3 and Deluge 2.2.0; µTorrent 3.6.0 moves to build 47254 and BitTorrent to 7.11.0. µTorrent 3.5.5, 3.5.4 and BitTorrent 7.10.3 are retired: their tabs move to the current version of the same client and keep its port.
-- **Announces** — escaping, headers, address parameters and announce intervals follow each client more closely. Each session reports its own transfer, and Finished (%) follows the progress reached.
-- **Tracker responses** — a refused completed announce is retried, a pending one is sent before stopping, stopped is only sent after an accepted started, and manual updates wait for the tracker's minimum interval.
-- **Several torrents** — open several files or a whole folder at once. A torrent already open for the same tracker is detected.
-- **Accessibility and saving** — screen-reader names and full texts in tooltips; counters and progress are saved after each accepted announce, and sessions from 2.0 are migrated.
-- **Dependencies** — Avalonia 12.1.4.
+- **Languages** - the interface is available in 42 languages. It follows the system language and can be changed in the ⓘ panel; Arabic, Hebrew and Persian are laid out right to left.
+- **Ports and peers** - tabs of one client share its listening port, drawn from that client's usual range and kept between launches. Incoming connections, including encrypted ones, are answered as that client would.
+- **Client profiles** - add qBittorrent 5.2.4 (default), Transmission 4.1.3 and Deluge 2.2.0; µTorrent 3.6.0 moves to build 47254 and BitTorrent to 7.11.0. µTorrent 3.5.5, 3.5.4 and BitTorrent 7.10.3 are retired: their tabs move to the current version of the same client and keep its port.
+- **Announces** - escaping, headers, address parameters and announce intervals follow each client more closely. Each session reports its own transfer, and Finished (%) follows the progress reached.
+- **Tracker responses** - a refused completed announce is retried, a pending one is sent before stopping, stopped is only sent after an accepted started, and manual updates wait for the tracker's minimum interval.
+- **Several torrents** - open several files or a whole folder at once. A torrent already open for the same tracker is detected.
+- **Accessibility and saving** - screen-reader names and full texts in tooltips; counters and progress are saved after each accepted announce, and sessions from 2.0 are migrated.
+- **Dependencies** - Avalonia 12.1.4.
 
 ## 2.2.0
 
-- **Linux AppImages** — fix the glibc startup error on Ubuntu 22.04 and preserve portable settings between launches.
-- **Torrent and session reliability** — validate cached torrents, reload changed files, and keep counters and saved tabs consistent.
-- **Tracker robustness** — reject malformed responses and ambiguous client profiles; reduce memory use when processing peer lists.
-- **Interface and activation** — prevent actions on closed tabs, respect active-session input locks, and improve single-instance activation.
-- **Android 17** — handle local-network permissions and cancelled starts while preserving public tracker access when optional LAN access is denied.
-- **Dependencies** — use stable Avalonia 12.1.3 and SkiaSharp 3.119.4 with the official .NET 11 RC1 toolchain; no nightly packages.
-- **Build organization** — centralize generated files under `artifacts`, keep release packages in `Installer/Output`, and detect Visual Studio 2026 build tools.
+- **Linux AppImages** - fix the glibc startup error on Ubuntu 22.04 and preserve portable settings between launches.
+- **Torrent and session reliability** - validate cached torrents, reload changed files, and keep counters and saved tabs consistent.
+- **Tracker robustness** - reject malformed responses and ambiguous client profiles; reduce memory use when processing peer lists.
+- **Interface and activation** - prevent actions on closed tabs, respect active-session input locks, and improve single-instance activation.
+- **Android 17** - handle local-network permissions and cancelled starts while preserving public tracker access when optional LAN access is denied.
+- **Dependencies** - use stable Avalonia 12.1.3 and SkiaSharp 3.119.4 with the official .NET 11 RC1 toolchain; no nightly packages.
+- **Build organization** - centralize generated files under `artifacts`, keep release packages in `Installer/Output`, and detect Visual Studio 2026 build tools.
 
 ## 2.1.0
 
-- **UDP trackers** — announce and scrape over UDP with IPv4/IPv6 support, cancellation and bounded
+- **UDP trackers** - announce and scrape over UDP with IPv4/IPv6 support, cancellation and bounded
   retransmissions. UDP trackers require a direct connection; the proxy options apply to HTTP/HTTPS.
-- **v2 and hybrid torrents** — load v1, v2 and hybrid metadata with size, hash and integrity checks.
+- **v2 and hybrid torrents** - load v1, v2 and hybrid metadata with size, hash and integrity checks.
   The selected client profile is checked before starting a pure v2 torrent; hybrids retain their v1
   identity where required. Transmission 4.0.6, µTorrent and BitTorrent profiles exclude pure v2.
-- **Pause and automatic recovery** — pause and resume a session without changing its identity.
+- **Pause and automatic recovery** - pause and resume a session without changing its identity.
   Upload pauses when the tracker reports no leechers and resumes when they return through normal
   announces; a manual pause remains independent. Upload and download keep separate Random controls.
-- **Reliable counters and completion** — resume the counters belonging to the loaded torrent, keep
+- **Reliable counters and completion** - resume the counters belonging to the loaded torrent, keep
   them isolated between tabs, and freeze elapsed time when a session stops. Queued display updates use coherent current state; graph samples account for elapsed time. When completion and an
   automatic stop coincide, completion is announced first; a successful finish is recorded only after
   the final notifications succeed.
-- **Tracker retries and feedback** — temporary connection failures preserve pending announce events
+- **Tracker retries and feedback** - temporary connection failures preserve pending announce events
   for retry. An explicit tracker refusal stops the affected session, including an empty failure
   message. Tracker warnings remain visible without stopping the session, and valid announce intervals
   longer than a day are respected.
-- **HTTP compatibility** — read complete replies without waiting for the server to close the
+- **HTTP compatibility** - read complete replies without waiting for the server to close the
   connection, validate compressed responses within size limits, and keep redirects inside a common
   timeout. Escaped tracker URLs, existing query parameters and per-session tracker IDs are preserved.
-- **Proxy and IPv6 connections** — improve HTTP CONNECT and SOCKS4/4a/5 negotiation, authenticated
+- **Proxy and IPv6 connections** - improve HTTP CONNECT and SOCKS4/4a/5 negotiation, authenticated
   proxy handling, IPv4 fallback and IPv6 proxy endpoints. Listener collisions and cancellation stay
   isolated to the affected session.
-- **Updated client profiles** — add qBittorrent 5.2.3 and 5.1.4, µTorrent 3.5.4 and BitTorrent
+- **Updated client profiles** - add qBittorrent 5.2.3 and 5.1.4, µTorrent 3.5.4 and BitTorrent
   7.10.3 (44429). Correct build-specific µTorrent identities, Transmission 4.0.6 key and encoding
   rules, and libtorrent-based identity generation.
-- **Custom identities and profiles** — keep raw peer IDs consistent between HTTP, UDP and the peer
+- **Custom identities and profiles** - keep raw peer IDs consistent between HTTP, UDP and the peer
   handshake, with a readable `hex:` form for binary IDs. Generated keys follow the selected profile's
   refresh policy while custom keys remain untouched. A validated `clients.json` can extend or override
   the catalogue; invalid files leave the built-in profiles available.
-- **Safer saved sessions** — save setting changes, edited tracker URLs and torrent counters with
+- **Safer saved sessions** - save setting changes, edited tracker URLs and torrent counters with
   atomic replacement and a previous-snapshot backup. Recovery keeps the healthy backup intact. Fallback storage is isolated per installation;
   resetting one tab's settings preserves its counters and the other tabs. Missing profiles and older
   settings receive explicit migration handling.
-- **Clearer controls and status** — shorten stop-condition labels, colour the seeder/leecher counts,
+- **Clearer controls and status** - shorten stop-condition labels, colour the seeder/leecher counts,
   and keep specific session statuses in one line below the terminal. A taller status bar and matching default window height provide
   more breathing room. The leechers/seeders ratio is available as an automatic stop condition.
-- **Desktop and phone layouts** — retain the tabbed landscape/portrait interface, align the main
+- **Desktop and phone layouts** - retain the tabbed landscape/portrait interface, align the main
   action buttons, and shorten button captions only when space is limited. Thin scrollbars have a
   wider interaction area and a clean focus outline; the changelog viewer adapts to the available screen size.
-- **Terminal tools** — filter, copy or save displayed log lines and choose whether to follow new
+- **Terminal tools** - filter, copy or save displayed log lines and choose whether to follow new
   output. Bounded queues and batched text updates reduce repeated text rebuilding while keeping the
   terminal selectable and independently scrollable. Clear resets both the log and graph; Set defaults uses the same cleanup without erasing torrent counters.
-- **Manual updates and desktop closing** — confirm a manual tracker update with a live countdown,
+- **Manual updates and desktop closing** - confirm a manual tracker update with a live countdown,
   remember the choice to keep active sessions in the tray or quit, and save final counters before
   exiting. Window position and size are restored, with keyboard shortcuts for common actions.
-- **Android lifecycle** — handle Back by dismissing an open dialog or backgrounding active sessions,
+- **Android lifecycle** - handle Back by dismissing an open dialog or backgrounding active sessions,
   avoid repeated notification-permission prompts, and coordinate the foreground service and its
   notification with running or paused sessions. Safe-area insets, the 125% scale and touch controls
   are retained.
-- **Diagnostics and release history** — open local version/platform details, read the changelog and
+- **Diagnostics and release history** - open local version/platform details, read the changelog and
   check GitHub for a newer stable release on request. Opening the information dialog does not start
   an update check or contact a separate statistics service.
-- **Single-file Windows ARM64** — statically link Skia and HarfBuzz into the Native AOT executable,
+- **Single-file Windows ARM64** - statically link Skia and HarfBuzz into the Native AOT executable,
   matching the single-EXE distribution used on x64. No graphics DLLs are shipped alongside it or
   extracted at startup; Windows rendering remains software-based.
-- **Build and validation tools** — add headless build commands, clearer process failures, protected
+- **Build and validation tools** - add headless build commands, clearer process failures, protected
   output handling and repeatable local validation. Windows/Linux/Android packaging keeps the existing
   output locations; a macOS packaging script and a Windows/Linux/macOS validation workflow are included.
 
@@ -88,48 +101,48 @@ other torrent client needs to be installed, running or inspected.
 
 ## 2.0.1
 
-- **Accurate error messages** — a tracker answering with an HTTP error (a Cloudflare 5xx, for instance)
+- **Accurate error messages** - a tracker answering with an HTTP error (a Cloudflare 5xx, for instance)
   was reported as "no connection to tracker", which blamed your own network for a failure on the
   tracker's server. The status code is now shown for what it is.
-- **qBittorrent URL escaping** — use libtorrent's unreserved-character set for tracker parameters. This does not establish full client equivalence.
+- **qBittorrent URL escaping** - use libtorrent's unreserved-character set for tracker parameters. This does not establish full client equivalence.
 
-## 2.0.0 — re-fork by Freenitial
+## 2.0.0 - re-fork by Freenitial
 
 Full rewrite from WinForms / .NET Framework 4.8 to **Avalonia 12 / .NET 11**.
 
-- **UI rewritten** — dark Fluent interface, MVVM with compiled bindings, tabs for running several
+- **UI rewritten** - dark Fluent interface, MVVM with compiled bindings, tabs for running several
   torrents at once, a live upload graph, and a status line that reports the session state (tracker
   OK / empty swarm / error) with a matching colour on each tab. Layout adapts down to phone width.
-- **Pure emulation** — the legacy "read the torrent client's process memory" path is gone, so no
+- **Pure emulation** - the legacy "read the torrent client's process memory" path is gone, so no
   client needs to be installed or running and none is ever touched. RatioMaster can run alongside a
   real client; if the emulated listening port is already taken it degrades instead of failing.
-- **Client catalogue** — compiled definitions for qBittorrent, µTorrent, Transmission and Deluge. Current profile rules and compatibility limits are documented in [README.md](README.md#client-profiles).
-- **Engine hardening** — announces are time-bounded, bencode parsing survives truncated files,
+- **Client catalogue** - compiled definitions for qBittorrent, µTorrent, Transmission and Deluge. Current profile rules and compatibility limits are documented in [README.md](README.md#client-profiles).
+- **Engine hardening** - announces are time-bounded, bencode parsing survives truncated files,
   redirects resolve correctly, IPv6 peer lists (BEP 7) are supported, and the engine never
   overwrites your own settings.
-- **Portable session** — tabs, speeds and counters are restored on the next launch. Launching a
+- **Portable session** - tabs, speeds and counters are restored on the next launch. Launching a
   second time re-opens the running window instead of starting a competing process.
-- **Android support** — the same UI ships as an APK/AAB.
-- **One build script** — `Installer\build_RatioMaster_setup.bat` produces a single-file Windows
+- **Android support** - the same UI ships as an APK/AAB.
+- **One build script** - `Installer\build_RatioMaster_setup.bat` produces a single-file Windows
   executable (Native AOT, Skia statically linked), a win-arm64 zip, Linux AppImages for x86_64 and
   aarch64, and the Android packages.
 
-## RatioMaster.NET_httpsfix (25 Apr) — fork by HdiaSaad
+## RatioMaster.NET_httpsfix (25 Apr) - fork by HdiaSaad
 
 Complete HTTP/HTTPS networking overhaul for Cloudflare and TLS 1.2+ compatibility (branch
 `https_fix`, commit `a8f6a6b`).
 
-- **Native HTTPS support (SNI)** — switched to `SslStream` with `AuthenticateAsClient(host)` so the
+- **Native HTTPS support (SNI)** - switched to `SslStream` with `AuthenticateAsClient(host)` so the
   Server Name Indication is passed correctly to trackers. Fixes the "plain HTTP" port error and the
   rejection enforced by Cloudflare.
-- **.NET 4.8 and TLS upgrade** — moved the project from .NET Framework 4.0 to 4.8 and used
+- **.NET 4.8 and TLS upgrade** - moved the project from .NET Framework 4.0 to 4.8 and used
   `SslProtocols.None`, which automatically enables modern cryptography standards (TLS 1.2 and 1.3).
-- **Keep-Alive stall fixed (3-minute timeout)** — the `Connection: close` header is now forced on
+- **Keep-Alive stall fixed (3-minute timeout)** - the `Connection: close` header is now forced on
   emulated requests. Servers such as Nginx or Cloudflare that close the stream return the packet
   instead of freezing the `streamToUse.Read` loop indefinitely under HTTP/1.1.
-- **Payload cleanup** — emulated requests now terminate with proper `\r\n\r\n` sequences, avoiding
+- **Payload cleanup** - emulated requests now terminate with proper `\r\n\r\n` sequences, avoiding
   400 Bad Request.
-- **Housekeeping** — removed the old inaccessible StyleCop analysers from the `.csproj` files, which
+- **Housekeeping** - removed the old inaccessible StyleCop analysers from the `.csproj` files, which
   were blocking MSBuild compilation.
 
 ## Original project history (NikolayIT)

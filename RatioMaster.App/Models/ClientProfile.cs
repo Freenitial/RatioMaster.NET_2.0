@@ -1,17 +1,9 @@
 namespace RatioMaster.Models;
 
-using System;
-using System.Collections.Generic;
 using System.Collections.Immutable;
-using RatioMaster.Services;
-
-/// <summary>Named percent-encoding policies; each maps to the punctuation a client leaves unescaped.</summary>
-internal enum ClientUrlEncoding
-{
-    Libtorrent,
-    Rfc3986,
-    Alphanumeric,
-}
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
 
 /// <summary>How the emulated client fills its BEP 10 extension handshake.</summary>
 internal enum ExtensionHandshakeStyle
@@ -42,17 +34,18 @@ internal readonly record struct PortRange(int Minimum, int Maximum)
         {
             string[] bounds = part.Split('-', StringSplitOptions.TrimEntries);
             if (bounds.Length is < 1 or > 2
-                || !int.TryParse(bounds[0], System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int minimum)
-                || !int.TryParse(bounds[^1], System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int maximum)
+                || !int.TryParse(bounds[0], NumberStyles.None, CultureInfo.InvariantCulture, out int minimum)
+                || !int.TryParse(bounds[^1], NumberStyles.None, CultureInfo.InvariantCulture, out int maximum)
                 || minimum is < 1 or > 65535 || maximum < minimum || maximum > 65535) return false;
             parsed.Add(new PortRange(minimum, maximum));
         }
         return parsed.Count is > 0 and <= 16;
     }
 
-    internal static string Format(IReadOnlyList<PortRange> ranges) =>
-        string.Join(",", ranges.Select(range => range.Minimum == range.Maximum ? range.Minimum.ToString(System.Globalization.CultureInfo.InvariantCulture)
-            : range.Minimum.ToString(System.Globalization.CultureInfo.InvariantCulture) + "-" + range.Maximum.ToString(System.Globalization.CultureInfo.InvariantCulture)));
+    internal static string Format(IReadOnlyList<PortRange> ranges) => string.Join(",", ranges);
+
+    public override string ToString() => Minimum == Maximum ? Minimum.ToString(CultureInfo.InvariantCulture)
+        : string.Create(CultureInfo.InvariantCulture, $"{Minimum}-{Maximum}");
 
     internal static bool Contains(IReadOnlyList<PortRange> ranges, int port) => ranges.Any(range => port >= range.Minimum && port <= range.Maximum);
 
@@ -60,7 +53,7 @@ internal readonly record struct PortRange(int Minimum, int Maximum)
     internal static int Pick(IReadOnlyList<PortRange> ranges)
     {
         int total = ranges.Sum(range => range.Count);
-        int index = System.Security.Cryptography.RandomNumberGenerator.GetInt32(total);
+        int index = RandomNumberGenerator.GetInt32(total);
         foreach (PortRange range in ranges)
         {
             if (index < range.Count) return range.Minimum + index;
@@ -136,10 +129,8 @@ internal sealed class ClientProfile
 
     internal string EncodePeerId(string raw)
     {
-        RandomStringGenerator encoder = new();
-        if (PeerIdLiteralPrefix.Length > 0 && raw.StartsWith(PeerIdLiteralPrefix, StringComparison.Ordinal))
-            return PeerIdLiteralPrefix + encoder.UrlEncode(raw[PeerIdLiteralPrefix.Length..], PeerIdUpperCase, Unreserved);
-        return encoder.UrlEncode(raw, PeerIdUpperCase, Unreserved);
+        string literal = raw.StartsWith(PeerIdLiteralPrefix, StringComparison.Ordinal) ? PeerIdLiteralPrefix : string.Empty;
+        return literal + ClientEncoding.Escape(raw[literal.Length..], PeerIdUpperCase, Unreserved);
     }
 
     /// <summary>
@@ -170,10 +161,20 @@ internal static class ClientEncoding
 
     internal static readonly IReadOnlyList<PortRange> DefaultPorts = [new PortRange(1024, 65535)];
 
-    internal static string UnreservedFor(ClientUrlEncoding policy) => policy switch
+    /// <summary>
+    /// Percent-encodes bytes given as Latin-1 characters. Letters and digits are never escaped;
+    /// <paramref name="unreserved"/> lists the punctuation the client also leaves as is.
+    /// </summary>
+    internal static string Escape(string value, bool upperCase, string unreserved)
     {
-        ClientUrlEncoding.Libtorrent => LibtorrentUnreserved,
-        ClientUrlEncoding.Rfc3986 => Rfc3986Unreserved,
-        _ => string.Empty,
-    };
+        string digits = upperCase ? "0123456789ABCDEF" : "0123456789abcdef";
+        StringBuilder output = new(value.Length * 3);
+        foreach (char character in value)
+        {
+            if (character > byte.MaxValue) throw new ArgumentException("Only bytes can be percent-encoded.", nameof(value));
+            if (char.IsAsciiLetterOrDigit(character) || unreserved.Contains(character)) output.Append(character);
+            else output.Append('%').Append(digits[character >> 4]).Append(digits[character & 15]);
+        }
+        return output.ToString();
+    }
 }

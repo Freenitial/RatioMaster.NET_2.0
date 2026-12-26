@@ -36,12 +36,22 @@ function Invoke-CheckedDotnet {
 
     Write-Host ('dotnet ' + ($Arguments -join ' '))
     $previousPreference = $ErrorActionPreference
+    $previousEncoding = $null
     $ErrorActionPreference = 'Continue'
     try {
+        # The CLI writes UTF-8; a path with accents would otherwise be misread.
+        try {
+            $previousEncoding = [Console]::OutputEncoding
+            [Console]::OutputEncoding = New-Object Text.UTF8Encoding($false)
+        }
+        catch { $previousEncoding = $null }
         $lines = @(& $dotnetPath @Arguments 2>&1 | ForEach-Object { [string]$_ })
         $code = $LASTEXITCODE
     }
     finally {
+        if ($null -ne $previousEncoding) {
+            try { [Console]::OutputEncoding = $previousEncoding } catch { Write-Verbose $_.Exception.Message }
+        }
         $ErrorActionPreference = $previousPreference
     }
 

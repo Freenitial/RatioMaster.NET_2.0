@@ -1,17 +1,12 @@
 #if DEBUG
 namespace RatioMaster;
 
-using System;
 using System.Buffers.Binary;
-using System.IO;
-using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Numerics;
 using System.Security.Cryptography;
 using System.Text;
-using System.Threading;
-using System.Threading.Tasks;
 using RatioMaster.Engine;
 using RatioMaster.Models;
 
@@ -55,6 +50,7 @@ internal static class PeerWireSelfTest
             () => EncryptedAsync(new Exchange(0x01, ExpectRc4: false, HandshakePipelinedInPlaintext: true)));
         await Check("MSE for an unknown torrent is closed without a reply", UnknownEncryptedAsync);
         await Check("connections reset before being accepted do not stop the listener", ResetBeforeAcceptAsync);
+        await Check("the answer comes before the peer ID and survives an early close", EarlyAnswerAsync);
         await Check("partial availability is stable, grows with progress and fills spare bits correctly", PartialBitfield);
         return passed;
     }
@@ -62,7 +58,7 @@ internal static class PeerWireSelfTest
     private sealed record Exchange(uint Provide, bool ExpectRc4, string Profile = "Transmission", bool PublicKeyStartsWith19 = false,
         int InitialPadding = 0, bool HandshakeAfterSelection = false, bool HandshakePipelinedInPlaintext = false);
 
-    private static (PeerListenerHub Hub, PeerListenerHub.Registration Registration, int Port, PeerTorrent Torrent) Serve(string family, double progress)
+    private static (PeerListenerHub Hub, PeerListenerHub.Registration Registration, int Port, PeerTorrent Torrent) Serve(string family, double progress, bool realistic = true)
     {
         int port = FreePort();
         PeerListenerHub hub = new();
@@ -70,7 +66,7 @@ internal static class PeerWireSelfTest
         PeerTorrent torrent = new()
         {
             InfoHashes = [Hash], PeerId = Encoding.Latin1.GetBytes(profile.PeerID), Wire = profile.PeerWire, AdvertisedPort = port,
-            PieceCount = 21, Metadata = Metadata, Realistic = true, Progress = () => progress,
+            PieceCount = 21, Metadata = Metadata, Realistic = realistic, Progress = () => progress,
         };
         PeerListenerHub.Registration registration = hub.Register(port, torrent, (_, _) => { });
         return (hub, registration, port, torrent);
@@ -148,6 +144,7 @@ internal static class PeerWireSelfTest
             Require(Encoding.Latin1.GetString(handshake).Contains("13:metadata_sizei40000e", StringComparison.Ordinal)
                 && PeerWire.ReadExtensionId(handshake.AsSpan(2), "ut_metadata") == 2, "A public torrent advertises its metadata.");
             await ReadMessage(stream);
+            await stream.WriteAsync(Frame(PeerWire.ExtensionMessage(0, "d1:md11:ut_metadatai99999999999999999999eee"u8)[4..]));
             await stream.WriteAsync(Frame(PeerWire.ExtensionMessage(0, "d1:md11:ut_metadatai5eee"u8)[4..]));
             await stream.WriteAsync(Frame(PeerWire.ExtensionMessage(2, "d8:msg_typei0e5:piecei2ee"u8)[4..]));
             byte[] piece = await ReadMessage(stream);
@@ -247,6 +244,29 @@ internal static class PeerWireSelfTest
             try { while ((read = await stream.ReadAsync(rest, timeout.Token)) > 0) total += read; }
             catch (IOException) { }
             Require(total <= 512, "Only PadB may follow for a torrent this port does not serve.");
+        }
+    }
+
+    private static async Task EarlyAnswerAsync()
+    {
+        foreach (bool realistic in new[] { true, false })
+        {
+            var (_, registration, port, torrent) = Serve("qBittorrent", 1, realistic);
+            using (registration)
+            {
+                // A port checker sends no peer ID and waits for the answer.
+                using TcpClient checker = await Connect(port);
+                byte[] handshake = PeerWire.Handshake(Reserved(), Hash, new byte[20]);
+                await checker.GetStream().WriteAsync(handshake.AsMemory(0, 48));
+                Require((await ReadExactly(checker.GetStream(), 68)).AsSpan(48, 20).SequenceEqual(torrent.PeerId), "The info-hash is enough to be answered.");
+
+                // A peer that keeps talking must still receive the whole answer when the session closes first.
+                using TcpClient talker = await Connect(port);
+                await talker.GetStream().WriteAsync((byte[])[.. handshake, .. new byte[20000]]);
+                await Task.Delay(100);
+                Require((await ReadExactly(talker.GetStream(), 68)).AsSpan(48, 20).SequenceEqual(torrent.PeerId), "Unread bytes must not cancel the answer.");
+                if (!realistic) Require(await ClosedAsync(talker.GetStream()), "Without realistic mode the connection ends after the handshake.");
+            }
         }
     }
 

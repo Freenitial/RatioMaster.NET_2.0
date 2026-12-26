@@ -1,17 +1,10 @@
 #if DEBUG
 namespace RatioMaster;
 
-using System;
-using System.Collections.Generic;
-using System.IO;
 using System.IO.Pipes;
-using System.Linq;
 using System.Text;
 using System.Text.Json;
-using System.Threading.Tasks;
-using System.Threading;
 using RatioMaster.Services;
-using RatioMaster.ViewModels;
 
 internal static class PersistenceSelfTest
 {
@@ -80,12 +73,15 @@ internal static class PersistenceSelfTest
                 "a standalone executable ignores AppImage variables inherited from another application");
             byte[] torrentBytes = TorrentFormatSelfTest.V2FixtureBytes();
             string cacheDirectory = Path.Combine(directory, "torrent-cache");
-            string cached = RatioTabViewModel.TryCacheTorrent(torrentBytes, cacheDirectory)!;
+            string usualLocation = TorrentCache.Location;
+            TorrentCache.Location = cacheDirectory;
+            string cached = TorrentCache.Store(torrentBytes)!;
             File.WriteAllBytes(cached, [1, 2, 3]);
-            Check(RatioTabViewModel.TryCacheTorrent(torrentBytes, cacheDirectory) == cached
+            Check(TorrentCache.Store(torrentBytes) == cached
                 && File.ReadAllBytes(cached).SequenceEqual(torrentBytes)
                 && !Directory.EnumerateFiles(cacheDirectory, "*.tmp").Any(),
                 "reselecting torrent content atomically repairs a truncated private cache copy");
+            TorrentCache.Location = usualLocation;
             string path = Path.Combine(directory, "session.json");
             SessionRepository repository = new(path);
             SessionData Snapshot(long uploaded) => new()
@@ -104,6 +100,33 @@ internal static class PersistenceSelfTest
             File.WriteAllText(path, "{damaged again");
             Check(repository.Load()?.Tabs[0].Uploaded == 1,
                 "saving after recovery preserves the healthy backup instead of replacing it with corrupt data");
+            File.WriteAllText(path + ".bak", "{damaged backup");
+            File.WriteAllText(path, "{damaged once more");
+            Check(repository.Load() is null && repository.LoadWarning == SessionLoadWarning.Unreadable, "an unreadable session is reported");
+            repository.Save(Snapshot(4));
+            repository.Save(Snapshot(5));
+            string[] kept = Directory.GetFiles(directory, "session.json*.damaged-*").Select(File.ReadAllText).Order(StringComparer.Ordinal).ToArray();
+            Check(kept.Contains("{damaged once more") && kept.Contains("{damaged backup") && repository.Load()?.Tabs[0].Uploaded == 5,
+                "unreadable session files are set aside by the next save, never overwritten");
+            for (int index = 0; index < 8; index++)
+            {
+                File.WriteAllText(path, "{damaged " + index);
+                repository.Load();
+                repository.Save(Snapshot(5));
+            }
+            Check(Directory.GetFiles(directory, "session.json.damaged-*").Length <= 5, "only the latest unreadable files are kept");
+            using (FileStream scanner = new(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                Task release = Task.Run(async () => { await Task.Delay(150); scanner.Dispose(); });
+                repository.Save(Snapshot(6));
+                await release;
+            }
+            using (FileStream scanner = new(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                Task release = Task.Run(async () => { await Task.Delay(150); scanner.Dispose(); });
+                Check(repository.Load()?.Tabs[0].Uploaded == 6 && repository.LoadWarning == SessionLoadWarning.None, "a file held for a moment by another program is waited for");
+                await release;
+            }
             Task[] writes = Enumerable.Range(10, 30).Select(i => repository.SaveAsync(Snapshot(i))).ToArray();
             repository.Save(Snapshot(99));
             await Task.WhenAll(writes);
@@ -149,6 +172,10 @@ internal static class PersistenceSelfTest
             rates.Reset(10000);
             Check(!rates.Sample(10500, 0.5) && rates.Sample(13000, 3) && rates.Snapshot()[^1] == 1000,
                 "graph samples bytes per second over elapsed time without shifting on intermediate UI events");
+            rates.Reset(0);
+            int points = 0;
+            for (int tick = 1; tick <= 40; tick++) if (rates.Sample(tick * 1000, tick + (tick % 2 == 0 ? -0.012 : 0.012))) points++;
+            Check(points == 40, "a one-second timer that comes a few milliseconds early still gives one graph point per second: " + points);
             rates.Reset(13000, 3);
             Check(rates.Snapshot().All(value => value == 0) && rates.Sample(14000, 4) && rates.Snapshot()[^1] == 1000,
                 "clearing graph history preserves its current counter baseline without a resume spike");

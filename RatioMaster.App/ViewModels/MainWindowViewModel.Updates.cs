@@ -1,17 +1,13 @@
 namespace RatioMaster.ViewModels;
 
-using System;
 using System.Runtime.InteropServices;
-using System.Threading;
-using System.Threading.Tasks;
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using RatioMaster.Localization;
 using RatioMaster.Services;
 using RatioMaster.Models;
-using System.Collections.Generic;
 
-public partial class MainWindowViewModel
+public sealed partial class MainWindowViewModel
 {
     [ObservableProperty] private bool aboutOpen;
     [ObservableProperty] private bool changelogOpen;

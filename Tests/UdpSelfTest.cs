@@ -1,19 +1,12 @@
 #if DEBUG
 namespace RatioMaster;
 
-using System;
 using System.Buffers.Binary;
-using System.Collections.Generic;
-using System.IO;
-using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
-using System.Threading;
-using System.Threading.Tasks;
 using RatioMaster.BitTorrent;
 using RatioMaster.Engine;
-using RatioMaster.Services;
 using RatioMaster.Models;
 
 /// <summary>Loopback-only UDP transport checks. Run with await UdpSelfTest.RunAsync().</summary>
@@ -58,7 +51,7 @@ internal static class UdpSelfTest
     private static Task EngineV2Async(bool reject) => WithTrackerAsync(AddressFamily.InterNetwork, async (server, uri, ct) =>
     {
         Torrent metadata = TorrentFormatSelfTest.V2Fixture();
-        EngineHost host = new();
+        TestHost host = new() { UploadRateBytes = 0 };
         RatioEngine engine = new(host);
         TaskCompletionSource accepted = new(TaskCreationOptions.RunContinuationsAsynchronously);
         TaskCompletionSource stopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -89,15 +82,15 @@ internal static class UdpSelfTest
             engine.Start(new SessionConfig
             {
                 Client = ClientCatalog.Create("qBittorrent", "5.1.0"), Proxy = new(),
-                Tracker = uri.OriginalString, HashHex = Convert.ToHexString(metadata.FullInfoHash), InfoHash = metadata.InfoHash,
-                TotalLength = (long)metadata.TotalLength, PieceCount = metadata.PieceCount,
+                Tracker = uri.OriginalString, InfoHash = metadata.InfoHash,
+                TotalLength = metadata.TotalLength, PieceCount = metadata.PieceCount,
                 FinishedPercent = 100, Interval = 120, Port = "43210", Key = "ABC12345",
                 PeerID = "-qB5100-integration0", NumWant = "20",
             });
             if (reject)
             {
                 await stopped.Task.WaitAsync(ct).ConfigureAwait(false);
-                Require(!engine.IsRunning && host.Error.Contains("passkey rejected"), "UDP rejection must stop the session.");
+                Require(!engine.IsRunning && engine.GetStats() is { AlertLevel: AlertLevel.Error } stats && stats.AlertMessage.Contains("passkey rejected", StringComparison.Ordinal), "UDP rejection must stop the session.");
             }
             else
             {
@@ -109,21 +102,6 @@ internal static class UdpSelfTest
         }
         finally { await engine.StopAsync().ConfigureAwait(false); }
     });
-
-    private sealed class EngineHost : IEngineHost
-    {
-        public bool UseTcpListener => false;
-        public bool RequestScrape => false;
-        public long UploadRateBytes => 0;
-        public long DownloadRateBytes => 0;
-        public bool RandomUploadEnabled => false;
-        public bool RandomDownloadEnabled => false;
-        public string StopWhen => "Never";
-        public string StopValue => "";
-        public StopConditionSettings StopCondition => new(RatioMaster.Engine.StopCondition.Never, StopValue);
-        internal string Error = "";
-        public void ApplyAlert(EngineAlert level, string message) { if (level == EngineAlert.Error) Error = message; }
-    }
 
     private static Task AnnounceAsync(AddressFamily family) => WithTrackerAsync(family, async (server, uri, ct) =>
     {
@@ -214,10 +192,11 @@ internal static class UdpSelfTest
                             incoming = await server.ReceiveAsync(ct).ConfigureAwait(false);
                         }
 
-                        byte[] response = Reply(incoming, error ? 3 : action, error ? 1508 : action == 0 ? 15 : 19);
+                        byte[] response = Reply(incoming, error ? 3 : action, error ? 5008 : action == 0 ? 15 : 19);
                         if (error)
                         {
-                            Encoding.UTF8.GetBytes("passkey rejected: " + new string('x', 1400)).CopyTo(response, 8);
+                            // Too long, in a single-byte encoding and with a control character: shown as one readable line.
+                            Encoding.Latin1.GetBytes("passkey\0refusée: " + new string('x', 4900)).CopyTo(response, 8);
                         }
 
                         await SendAsync(server, incoming, response, ct).ConfigureAwait(false);
@@ -227,8 +206,8 @@ internal static class UdpSelfTest
                         ? new UdpTrackerClient().ScrapeAsync(uri, Request().InfoHash, ct)
                         : new UdpTrackerClient().AnnounceAsync(uri, Request(), ct);
                     Task assertion = error
-                        ? ExpectAsync<IOException>(() => operation, ex => ex.Message.Contains("passkey rejected:")
-                            && ex.Message.EndsWith('…') && ex.Message.Length < 1100)
+                        ? ExpectAsync<IOException>(() => operation, ex => ex.Message.StartsWith("passkey refusée: x", StringComparison.Ordinal)
+                            && ex.Message.EndsWith('…') && ex.Message.Length < 4200)
                         : ExpectAsync<InvalidDataException>(() => operation, ex => ex.Message.Contains("truncated"));
                     await Task.WhenAll(ServeAsync(), assertion).ConfigureAwait(false);
                 }).ConfigureAwait(false);
@@ -242,13 +221,44 @@ internal static class UdpSelfTest
                 UdpReceiveResult connect = await ReadConnectAsync(server, ct).ConfigureAwait(false);
                 await SendAsync(server, connect, ConnectReply(connect), ct).ConfigureAwait(false);
                 UdpReceiveResult announce = await server.ReceiveAsync(ct).ConfigureAwait(false);
-                await SendAsync(server, announce, AnnounceReply(announce, [127]), ct).ConfigureAwait(false);
+                await SendAsync(server, announce, AnnounceReply(announce, [127, 0, 0, 1, 26, 225, 127]), ct).ConfigureAwait(false);
             }
 
-            await Task.WhenAll(ServeAsync(), ExpectAsync<InvalidDataException>(
-                () => new UdpTrackerClient().AnnounceAsync(uri, Request(), ct),
-                ex => ex.Message.Contains("peer record"))).ConfigureAwait(false);
+            Task<ValueDictionary> client = new UdpTrackerClient().AnnounceAsync(uri, Request(), ct);
+            await Task.WhenAll(ServeAsync(), client).ConfigureAwait(false);
+            Require(((ValueString)(await client.ConfigureAwait(false))["peers"]).Length == 6, "A cut peer record must only lose that peer.");
         }).ConfigureAwait(false);
+
+        // A forgotten connection ID is renewed once; a tracker that keeps refusing it is retried later, not obeyed as a rejection.
+        foreach (bool persistent in new[] { false, true })
+        {
+            await WithTrackerAsync(AddressFamily.InterNetwork, async (server, uri, ct) =>
+            {
+                async Task ServeAsync()
+                {
+                    for (ulong attempt = 0; attempt < 2; attempt++)
+                    {
+                        UdpReceiveResult connect = await ReadConnectAsync(server, ct).ConfigureAwait(false);
+                        await SendAsync(server, connect, ConnectReply(connect, ConnectionId + attempt), ct).ConfigureAwait(false);
+                        UdpReceiveResult announce = await server.ReceiveAsync(ct).ConfigureAwait(false);
+                        Require(BinaryPrimitives.ReadUInt64BigEndian(announce.Buffer) == ConnectionId + attempt, "The renewed connection must be used.");
+                        byte[] reply = AnnounceReply(announce, []);
+                        if (attempt == 0 || persistent)
+                        {
+                            byte[] message = Encoding.UTF8.GetBytes("Connection ID missmatch.");
+                            reply = Reply(announce, 3, 8 + message.Length);
+                            message.CopyTo(reply, 8);
+                        }
+
+                        await SendAsync(server, announce, reply, ct).ConfigureAwait(false);
+                    }
+                }
+
+                Task<ValueDictionary> client = new UdpTrackerClient().AnnounceAsync(uri, Request(), ct);
+                Task assertion = persistent ? ExpectAsync<IOException>(() => client, ex => ex is not TrackerRejectedException) : client;
+                await Task.WhenAll(ServeAsync(), assertion).ConfigureAwait(false);
+            }).ConfigureAwait(false);
+        }
     }
 
     private static async Task CancellationAsync()

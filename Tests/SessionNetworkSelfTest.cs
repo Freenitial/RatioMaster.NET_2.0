@@ -1,11 +1,8 @@
 #if DEBUG
 namespace RatioMaster;
 
-using System;
 using System.Net;
 using System.Net.Sockets;
-using System.Threading;
-using System.Threading.Tasks;
 using RatioMaster.Services;
 
 /// <summary>Offline policy checks for local-network permission and cancelled session preparation.</summary>

@@ -1,81 +1,51 @@
 namespace RatioMaster.BitTorrent;
 
-using System.IO;
 using RatioMaster.Localization;
 
-/// <summary>A validated BEP 3 / BEP 52 metainfo snapshot.</summary>
+/// <summary>What the application needs from a .torrent file, already checked by <see cref="TorrentMetainfo"/>.</summary>
 internal sealed class Torrent
 {
-    private TorrentMetainfo? metadata;
+    /// <summary>The first tracker this application can use, or empty for a torrent without one.</summary>
+    internal required string Announce { get; init; }
+    internal required string Name { get; init; }
 
-    internal Torrent()
+    /// <summary>Bytes of the whole swarm; hybrids include their v1 padding files.</summary>
+    internal required long TotalLength { get; init; }
+
+    /// <summary>Pieces of the whole swarm; in v2 every file starts on a piece boundary.</summary>
+    internal required int PieceCount { get; init; }
+
+    /// <summary>The 20 bytes trackers and peers use: SHA-1 for v1 and hybrid, the start of the SHA-256 for v2.</summary>
+    internal required byte[] InfoHash { get; init; }
+
+    /// <summary>The same in lower-case hexadecimal, to compare or display it.</summary>
+    internal string InfoHashText => field ??= Convert.ToHexStringLower(InfoHash);
+
+    /// <summary>The hashes a connecting peer may name: the swarm of a hybrid is reached through both of its versions.</summary>
+    internal IReadOnlyList<byte[]> PeerInfoHashes => IsHybrid ? [InfoHash, FullInfoHash[..20]] : [InfoHash];
+
+    /// <summary>The complete hash: SHA-256 (32 bytes) for v2 and hybrid, SHA-1 (20 bytes) for v1.</summary>
+    internal required byte[] FullInfoHash { get; init; }
+
+    /// <summary>True when the torrent has a v2 description, hybrids included.</summary>
+    internal bool IsV2 { get; init; }
+    internal bool IsHybrid { get; init; }
+
+    /// <summary>BEP 27: peers learnt outside the tracker (DHT, PEX, metadata exchange) are not used.</summary>
+    internal bool IsPrivate { get; init; }
+
+    /// <summary>The exact bencoded info dictionary: the metadata a client serves to peers (BEP 9).</summary>
+    internal ReadOnlyMemory<byte> InfoBytes { get; init; }
+
+    internal static Torrent Parse(byte[] data) => TorrentMetainfo.Parse(data);
+
+    /// <summary>Reads a whole .torrent file; the size limit is checked first, as any file can be picked.</summary>
+    internal static byte[] ReadFile(string path)
     {
-    }
-
-    internal Torrent(string localFilename)
-    {
-        using FileStream stream = File.OpenRead(localFilename);
-        metadata = TorrentMetainfo.Read(stream);
-    }
-
-    /// <summary>Reads from the current position, leaving the caller's stream open.</summary>
-    internal Torrent(Stream stream) => metadata = TorrentMetainfo.Read(stream);
-
-    private TorrentMetainfo Metadata => metadata
-        ?? throw new IncompleteTorrentData(Strings.TorrentNotLoaded);
-
-    /// <summary>Swarm byte length; hybrids include their v1 padding files.</summary>
-    internal ulong TotalLength => Metadata.TotalLength;
-
-    /// <summary>Piece indexes in the selected swarm; v2 files each start on a piece boundary.</summary>
-    internal int PieceCount => Metadata.PieceCount;
-
-    internal ValueDictionary Info => Metadata.Info;
-
-    /// <summary>20-byte wire hash: SHA-1 for v1/hybrid, first 20 SHA-256 bytes for pure v2.</summary>
-    internal byte[] InfoHash => (byte[])Metadata.InfoHash.Clone();
-
-    /// <summary>SHA-256 (32 bytes) for v2/hybrid, SHA-1 (20 bytes) for v1, over original info bytes.</summary>
-    internal byte[] FullInfoHash => (byte[])Metadata.FullInfoHash.Clone();
-
-    /// <summary>True when a validated v2 description is present, including hybrids.</summary>
-    internal bool IsV2 => Metadata.IsV2;
-
-    internal bool IsHybrid => Metadata.IsHybrid;
-
-    internal string Name => Metadata.Name;
-
-    /// <summary>Announce URL, first announce-list URL, or empty for trackerless metainfo.</summary>
-    internal string Announce => Metadata.Announce;
-
-    internal bool IsPrivate => Metadata.IsPrivate;
-
-    internal ReadOnlyMemory<byte> InfoBytes => Metadata.InfoBytes;
-
-    internal bool OpenTorrent(string localFilename)
-    {
-        try
-        {
-            using FileStream stream = File.OpenRead(localFilename);
-            return OpenTorrent(stream);
-        }
-        catch (IOException)
-        {
-            return false;
-        }
-    }
-
-    /// <summary>Commits only a fully validated snapshot. I/O failures return false; format errors throw.</summary>
-    internal bool OpenTorrent(Stream stream)
-    {
-        try
-        {
-            metadata = TorrentMetainfo.Read(stream);
-            return true;
-        }
-        catch (IOException)
-        {
-            return false;
-        }
+        using FileStream stream = new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        if (stream.Length > TorrentBencodeReader.MaxMetainfoBytes) throw new TorrentException(Strings.TorrentMetainfoTooLarge);
+        byte[] data = new byte[stream.Length];
+        stream.ReadExactly(data);
+        return data;
     }
 }

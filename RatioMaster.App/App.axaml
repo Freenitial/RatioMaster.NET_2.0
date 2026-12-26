@@ -13,7 +13,12 @@
   </Application.Resources>
 
   <Application.Styles>
-    <FluentTheme />
+    <!-- Not the accent colour of the system: with a grey one, START looks disabled. -->
+    <FluentTheme>
+      <FluentTheme.Palettes>
+        <ColorPaletteResources x:Key="Dark" Accent="#0078D7"/>
+      </FluentTheme.Palettes>
+    </FluentTheme>
     <StyleInclude Source="/Styles/GlobalStyles.axaml"/>
   </Application.Styles>
 

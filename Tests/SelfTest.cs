@@ -1,16 +1,7 @@
 #if DEBUG
 namespace RatioMaster;
 
-using System;
-using System.Collections.Generic;
-using System.IO;
-using System.Linq;
-using System.Net;
-using System.Net.Sockets;
 using System.Text;
-using System.Text.Json;
-using System.Threading;
-using System.Threading.Tasks;
 using RatioMaster.BitTorrent;
 using RatioMaster.Engine;
 using RatioMaster.Models;
@@ -28,9 +19,6 @@ internal static class SelfTest
 
     internal static int Run()
     {
-        using TcpListener listener = new(IPAddress.Loopback, 0);
-        listener.Start();
-        int port = ((IPEndPoint)listener.LocalEndpoint).Port;
         List<string> log = [];
         void Log(string s)
         {
@@ -42,53 +30,35 @@ internal static class SelfTest
             Console.WriteLine("  [engine] " + s);
         }
 
-        // 1. Build a minimal single-file .torrent pointing at our local tracker.
-        string tracker = $"http://127.0.0.1:{port}/announce";
-        byte[] torrentBytes = BuildTorrent(tracker, "selftest.bin", 4 * 1024 * 1024);
-        using MemoryStream torrentStream = new(torrentBytes);
-        Torrent torrent = new(torrentStream);
-        byte[] infoHash = torrent.InfoHash;
-        Console.WriteLine($"Torrent parsed: name={torrent.Name} announce={torrent.Announce} size={torrent.TotalLength} hash={Convert.ToHexString(infoHash)}");
-
-        // 2. Local tracker that answers announce + scrape with valid bencode.
-        using CancellationTokenSource serving = new();
+        // 1. A local tracker that answers announce + scrape with valid bencode, and a single-file .torrent naming it.
         int announceRequests = 0;
         using ManualResetEventSlim manualAnnounced = new();
-        Task server = Task.Run(async () =>
+        byte[] infoHash = [];
+        TrackerFixture fixture = new(request =>
         {
-            try
-            {
-                while (!serving.IsCancellationRequested)
-                {
-                    using TcpClient peer = await listener.AcceptTcpClientAsync(serving.Token);
-                    using NetworkStream stream = peer.GetStream();
-                    using StreamReader reader = new(stream, Encoding.ASCII, leaveOpen: true);
-                    string request = await reader.ReadLineAsync(serving.Token)
-                        ?? throw new IOException("The fixture received no HTTP request line.");
-                    while (await reader.ReadLineAsync(serving.Token) is { Length: > 0 }) { }
-                    bool announce = request.StartsWith("GET /announce?", StringComparison.Ordinal);
-                    if (announce) Interlocked.Increment(ref announceRequests);
-                    byte[] body = announce ? AnnounceResponse() : ScrapeResponse(infoHash);
-                    byte[] headers = Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n");
-                    await stream.WriteAsync(headers, serving.Token);
-                    await stream.WriteAsync(body, serving.Token);
-                    if (announce && !request.Contains("&event=", StringComparison.Ordinal)) manualAnnounced.Set();
-                }
-            }
-            catch (OperationCanceledException) when (serving.IsCancellationRequested) { }
-            catch (SocketException) when (serving.IsCancellationRequested) { }
+            if (!request.StartsWith("GET /announce?", StringComparison.Ordinal)) return ScrapeResponse(infoHash);
+            Interlocked.Increment(ref announceRequests);
+            if (!request.Contains("&event=", StringComparison.Ordinal)) manualAnnounced.Set();
+            return AnnounceResponse();
         });
+        string tracker = $"http://127.0.0.1:{fixture.Port}/announce";
+        Torrent torrent = Torrent.Parse(BuildTorrent(tracker, "selftest.bin", 4 * 1024 * 1024));
+        infoHash = torrent.InfoHash;
+        Console.WriteLine($"Torrent parsed: name={torrent.Name} announce={torrent.Announce} size={torrent.TotalLength} hash={Convert.ToHexString(infoHash)}");
 
-        // 3. Drive the real engine.
-        StubHost host = new();
+        // 2. Drive the real engine.
+        // A fixed positive rate makes the upload progress predictable.
+        TestHost host = new() { RequestScrape = true, UploadRateBytes = 100 * 1024 };
         RatioEngine engine = new(host);
         engine.Log += Log;
         EngineStats? last = null;
+        string healthy = string.Empty;
         using ManualResetEventSlim progressed = new();
         engine.Stats += s =>
         {
             last = s;
-            if (s.Uploaded > 0 && s.IntervalRemaining is > 0 and <= 600) progressed.Set();
+            if (s.AlertLevel == AlertLevel.Ok) healthy = s.AlertMessage;
+            if (s is { Uploaded: > 0, IsAnnouncing: false, IntervalRemaining: > 0 and <= 600 }) progressed.Set();
         };
 
         SessionConfig cfg = new()
@@ -96,9 +66,8 @@ internal static class SelfTest
             Client = ClientCatalog.Create("qBittorrent", "5.0.3"),
             Proxy = new ProxyConfig(),
             Tracker = tracker,
-            HashHex = Convert.ToHexString(infoHash),
             InfoHash = infoHash,
-            TotalLength = (long)torrent.TotalLength,
+            TotalLength = torrent.TotalLength,
             FinishedPercent = 100,
             Interval = 1800,
             Port = "6881",
@@ -120,15 +89,10 @@ internal static class SelfTest
         finally
         {
             try { engine.StopAsync().GetAwaiter().GetResult(); }
-            finally
-            {
-                serving.Cancel();
-                listener.Stop();
-                server.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
-            }
+            finally { fixture.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult(); }
         }
 
-        // 4. Assertions.
+        // 3. Assertions.
         string joined = string.Join("\n", log);
         bool connected = Volatile.Read(ref announceRequests) >= 2;
         bool gotPeers = joined.Contains("peers:");
@@ -148,7 +112,7 @@ internal static class SelfTest
         bool gotPeers6 = joined.Contains("peers6:") && joined.Contains("[2001:db8::1]:6881");
 
         // Tracker health and swarm counters use separate UI fields.
-        bool alerted = host.LastAlertLevel == EngineAlert.Ok && host.LastAlertMessage == "Tracker OK";
+        bool alerted = healthy == "Tracker OK";
 
         bool legacySession = LegacySessionLoads();
         bool profilesValid = ProfileSelfTest.Run();
@@ -174,7 +138,7 @@ internal static class SelfTest
         Report("Countdown uses HH:mm:ss", countdownFormat);
         Report("Confirmed manual update sends an announce without waiting for the next tick", manualSent);
         Report($"Uploaded counter grew ({(last?.Uploaded ?? 0)} bytes, ratio {last?.Ratio})", uploadedGrew);
-        Report($"Alert surfaced to UI ({host.LastAlertLevel}: {host.LastAlertMessage})", alerted);
+        Report($"Alert surfaced to UI ({healthy})", alerted);
         Report("Session counters and legacy random flags are preserved", legacySession);
         Report("Client profile encodings, builds and checksums", profilesValid);
         Report("No 'client not running' error", noProcessError);
@@ -280,41 +244,6 @@ internal static class SelfTest
         ms.Write(pieces);
         A("ee");
         return ms.ToArray();
-    }
-
-    private sealed class StubHost : IEngineHost
-    {
-        public bool UseTcpListener => false;
-
-        public bool RequestScrape => true;
-
-
-        public long UploadRateBytes => 100 * 1024;
-
-        public long DownloadRateBytes => 0;
-
-        // A fixed positive rate makes upload progress independent of randomized samples.
-        public bool RandomUploadEnabled => false;
-
-        public bool RandomDownloadEnabled => false;
-
-        // Stop is controlled explicitly by the fixture.
-        public string StopWhen => "Never";
-
-        public string StopValue => string.Empty;
-
-        public StopConditionSettings StopCondition => new(RatioMaster.Engine.StopCondition.Never, StopValue);
-
-        // Captured so the test can assert the engine surfaces a live condition to the tab's alert line.
-        public EngineAlert LastAlertLevel { get; private set; } = EngineAlert.None;
-
-        public string LastAlertMessage { get; private set; } = string.Empty;
-
-        public void ApplyAlert(EngineAlert level, string message)
-        {
-            LastAlertLevel = level;
-            LastAlertMessage = message;
-        }
     }
 }
 #endif

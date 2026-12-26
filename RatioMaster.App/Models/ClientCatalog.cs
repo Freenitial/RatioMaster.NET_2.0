@@ -1,12 +1,8 @@
 namespace RatioMaster.Models;
 
-using System;
-using System.Collections.Generic;
 using System.Collections.Immutable;
-using System.IO;
-using System.Linq;
-using System.Threading;
-using RatioMaster.Services;
+using System.Security.Cryptography;
+using System.Text.Json;
 
 internal sealed record ClientFamily(string Name, IReadOnlyList<string> Versions);
 
@@ -44,8 +40,8 @@ internal sealed record ClientProfileDefinition
     internal required string PeerIdPrefix { get; init; }
     internal string PeerIdLiteralPrefix { get; init; } = string.Empty;
     internal PeerIdTailKind PeerIdTail { get; init; } = PeerIdTailKind.Libtorrent;
-    internal int PeerIdByteMinimum { get; init; }
-    internal int PeerIdByteMaximum { get; init; } = 255;
+    internal byte PeerIdByteMinimum { get; init; }
+    internal byte PeerIdByteMaximum { get; init; } = 255;
     internal string Unreserved { get; init; } = ClientEncoding.LibtorrentUnreserved;
     internal bool HashUpperCase { get; init; }
     internal bool PeerIdUpperCase { get; init; }
@@ -62,14 +58,13 @@ internal sealed record ClientProfileDefinition
 
     internal ClientProfile Create()
     {
-        RandomStringGenerator generator = new();
         int length = 20 - PeerIdPrefix.Length;
         string suffix = PeerIdTail switch
         {
-            PeerIdTailKind.Libtorrent => generator.Generate(length, RandomStringGenerator.LibtorrentAlphabet.AsSpan()),
-            PeerIdTailKind.Binary => generator.GenerateBytes(length, PeerIdByteMinimum, PeerIdByteMaximum + 1),
-            PeerIdTailKind.Transmission => generator.GenerateTransmissionTail(),
-            PeerIdTailKind.UTorrent => generator.GenerateUTorrentTail(PeerIdPrefix, PeerIdByteMinimum, PeerIdByteMaximum + 1),
+            PeerIdTailKind.Libtorrent => RandomNumberGenerator.GetString(ClientIdentity.LibtorrentAlphabet, length),
+            PeerIdTailKind.Binary => ClientIdentity.RandomBytes(length, PeerIdByteMinimum, PeerIdByteMaximum),
+            PeerIdTailKind.Transmission => ClientIdentity.TransmissionTail(),
+            PeerIdTailKind.UTorrent => ClientIdentity.UTorrentTail(PeerIdPrefix, PeerIdByteMinimum, PeerIdByteMaximum),
             _ => throw new InvalidOperationException("Unknown peer ID generator."),
         };
         ClientProfile profile = new()
@@ -116,13 +111,13 @@ internal static class ClientCatalog
 {
     internal const int MaximumUserFileBytes = 1024 * 1024;
 
-    // libtorrent 1.2/2.0 http_tracker_connection: fixed order, %08X key, corrupt and redundant always present.
+    // libtorrent http_tracker_connection, unchanged from 1.2 to 2.1: fixed order, %08X key, corrupt and redundant always present.
     private const string LibtorrentQuery = "info_hash={infohash}&peer_id={peerid}&port={port}&uploaded={uploaded}&downloaded={downloaded}&left={left}&corrupt=0&key={key}{event}&numwant={numwant}&compact=1&no_peer_id=1&supportcrypto=1&redundant=0";
     private const string UTorrentQuery = "info_hash={infohash}&peer_id={peerid}&port={port}&uploaded={uploaded}&downloaded={downloaded}&left={left}&corrupt=0&key={key}{event}&numwant={numwant}&compact=1&no_peer_id=1";
 
-    // Transmission announcer-http.cc (4.0.6 and 4.1.3): corrupt only when nonzero, key formatted {:08X}.
+    // Transmission announcer-http.cc (4.0.6 to 4.1.5): corrupt only when nonzero, key formatted {:08X}.
     private const string TransmissionQuery = "info_hash={infohash}&peer_id={peerid}&port={port}&uploaded={uploaded}&downloaded={downloaded}&left={left}&numwant={numwant}&key={key}&compact=1&supportcrypto=1{event}";
-    internal const string DefaultProfileName = "qBittorrent 5.2.4";
+    internal const string DefaultProfileName = "qBittorrent 5.3.1";
     private static readonly ClientCatalogSnapshot BuiltIn = new(CreateBuiltIn(), DefaultProfileName);
     private static ClientCatalogSnapshot current = BuiltIn;
 
@@ -131,18 +126,16 @@ internal static class ClientCatalog
     internal static string DefaultVersion => Volatile.Read(ref current).Default.Version;
     internal static string? LoadError { get; private set; }
 
-    internal static ClientProfile Create(string family, string version)
-    {
-        ClientCatalogSnapshot snapshot = Volatile.Read(ref current);
-        return (snapshot.Find(family, version) ?? snapshot.Default).Create();
-    }
+    /// <summary>A client with a new identity: the default one when no such client exists.</summary>
+    internal static ClientProfile Create(string family, string version) => Definition(family, version).Create();
 
-    internal static bool TryCreate(string family, string version, out ClientProfile profile)
+    /// <summary>False when no such client exists; <paramref name="definition"/> is then the default one.</summary>
+    internal static bool TryFind(string family, string version, out ClientProfileDefinition definition)
     {
         ClientCatalogSnapshot snapshot = Volatile.Read(ref current);
-        ClientProfileDefinition? definition = snapshot.Find(family, version);
-        profile = (definition ?? snapshot.Default).Create();
-        return definition is not null;
+        ClientProfileDefinition? found = snapshot.Find(family, version);
+        definition = found ?? snapshot.Default;
+        return found is not null;
     }
 
     /// <summary>Resolves a saved family/version: exact match, else the newest version of the same family, else the default.</summary>
@@ -156,17 +149,12 @@ internal static class ClientCatalog
 
     internal static ClientProfileDefinition Definition(string family, string version)
     {
-        ClientCatalogSnapshot snapshot = Volatile.Read(ref current);
-        return snapshot.Find(family, version) ?? snapshot.Default;
+        TryFind(family, version, out ClientProfileDefinition definition);
+        return definition;
     }
 
-    internal static string GenerateKey(ClientProfile profile)
-    {
-        ArgumentNullException.ThrowIfNull(profile);
-        if (profile.KeyLength is < 1 or > 8) throw new ArgumentOutOfRangeException(nameof(profile));
-        return new RandomStringGenerator().Generate(profile.KeyLength,
-            (profile.KeyUpperCase ? "0123456789ABCDEF" : "0123456789abcdef").AsSpan());
-    }
+    internal static string GenerateKey(ClientProfile profile) =>
+        RandomNumberGenerator.GetHexString(profile.KeyLength, lowercase: !profile.KeyUpperCase);
 
     /// <summary>Loads before creating tabs. Invalid data selects the complete built-in catalogue.</summary>
     internal static string? LoadUserProfiles(string path)
@@ -183,7 +171,7 @@ internal static class ClientCatalog
             selected = ParseUserProfiles(bytes);
         }
         catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException) { }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Text.Json.JsonException
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException
             or ArgumentException or InvalidOperationException or InvalidDataException)
         {
             LoadError = error.Message;
@@ -199,6 +187,7 @@ internal static class ClientCatalog
 
     private static IReadOnlyList<ClientProfileDefinition> CreateBuiltIn() =>
     [
+        QBittorrent("5.3.1"),
         QBittorrent("5.2.4"),
         QBittorrent("5.2.3"),
         QBittorrent("5.1.4"),
@@ -207,6 +196,7 @@ internal static class ClientCatalog
         QBittorrent("4.6.7"),
         QBittorrent("4.6.5"),
         UTorrent("uTorrent", "3.6.0", "-UT360S-", 47254, "uTorrent/360(113358998)(47254)", "µTorrent 3.6.0"),
+        Transmission("4.1.5", requestQueue: 2000, GlobalAddressMode.Always),
         Transmission("4.1.3", requestQueue: 2000, GlobalAddressMode.Always),
         Transmission("4.0.6", requestQueue: 512, GlobalAddressMode.None),
         Deluge("2.2.0", "2.2.0", "2.0.7.0"),
@@ -216,7 +206,7 @@ internal static class ClientCatalog
     ];
 
     // libtorrent bt_peer_connection::write_handshake: DHT (7:0x01), extensions (5:0x10), fast (7:0x04);
-    // 1.2 also merkle (5:0x08); 2.0 adds the v2 upgrade bit (7:0x10) for v1 connections to hybrid torrents.
+    // 1.2 also merkle (5:0x08); 2.0 and 2.1 add the v2 upgrade bit (7:0x10) for v1 connections to hybrid torrents.
     private static PeerWireDefinition Libtorrent(string userAgent, bool version2) => new()
     {
         Reserved = ReservedBytes(version2 ? "0000000000100005" : "0000000000180005"),
@@ -232,6 +222,7 @@ internal static class ClientCatalog
     private const int LibtorrentIntervalFloor = 300;
     private const int LibtorrentDefaultMinInterval = 30;
 
+    // The official qBittorrent builds moved from libtorrent 2.0 to 2.1 with 5.3.0: same announce, same handshakes.
     // qBittorrent sessionimpl.cpp: user_agent "qBittorrent/<version>", first-run port rand(1024, 65535).
     private static ClientProfileDefinition QBittorrent(string version) => new()
     {

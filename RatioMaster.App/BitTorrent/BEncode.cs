@@ -1,10 +1,8 @@
 namespace RatioMaster.BitTorrent;
 
-using System;
 using System.Collections;
 using System.Collections.ObjectModel;
 using System.Globalization;
-using System.IO;
 using System.Text;
 using RatioMaster.Localization;
 
@@ -12,13 +10,10 @@ using RatioMaster.Localization;
 internal interface IBEncodeValue
 {
     byte[] Encode();
-
-    void Parse(Stream p);
 }
 
-internal class TorrentException(string message) : Exception(message);
-
-internal sealed class IncompleteTorrentData(string message) : TorrentException(message);
+/// <summary>Data that is not valid bencode, or not a torrent; the message is shown to the user.</summary>
+internal sealed class TorrentException(string message) : Exception(message);
 
 internal sealed class ValueList : IBEncodeValue, IEnumerable
 {
@@ -26,7 +21,7 @@ internal sealed class ValueList : IBEncodeValue, IEnumerable
 
     public IEnumerator GetEnumerator() => values.GetEnumerator();
 
-    public void Parse(Stream s)
+    internal void Parse(Stream s)
     {
         byte current = BEncode.ReadByteChecked(s);
         while ((char)current != 'e')
@@ -46,70 +41,57 @@ internal sealed class ValueList : IBEncodeValue, IEnumerable
 
     public byte[] Encode()
     {
-        Collection<byte> bytes = [(byte)'l'];
-        foreach (IBEncodeValue member in values)
-        {
-            foreach (byte b in member.Encode())
-            {
-                bytes.Add(b);
-            }
-        }
-
+        List<byte> bytes = [(byte)'l'];
+        foreach (IBEncodeValue member in values) bytes.AddRange(member.Encode());
         bytes.Add((byte)'e');
-        byte[] result = new byte[bytes.Count];
-        bytes.CopyTo(result, 0);
-        return result;
+        return bytes.ToArray();
     }
 }
 
+/// <summary>
+/// A byte string. Its text form is only built when asked for: most of them are hashes, sizes or names that are
+/// never displayed. Latin-1 maps each byte to one character, so binary payloads survive the round trip.
+/// </summary>
 internal sealed class ValueString : IBEncodeValue
 {
-    // Latin-1 maps each byte to one character, preserving binary bencode payloads.
-    private static readonly Encoding Enc = Encoding.Latin1;
-
-    private string v = string.Empty;
+    private string? text;
     private byte[] data = [];
 
-    internal int Length => v.Length;
+    internal ValueString()
+    {
+    }
+
+    internal ValueString(string value)
+    {
+        text = value;
+        data = Encoding.Latin1.GetBytes(value);
+    }
+
+    internal ValueString(byte[] bytes) => data = bytes;
+
+    internal int Length => data.Length;
 
     internal byte[] Bytes => data;
 
-    internal string String
-    {
-        get => v;
-        set
-        {
-            v = value;
-            data = Enc.GetBytes(v);
-        }
-    }
+    internal string String => text ??= Encoding.Latin1.GetString(data);
 
     public byte[] Encode()
     {
-        byte[] prefix = Enc.GetBytes(data.Length.ToString(CultureInfo.InvariantCulture) + ":");
+        byte[] prefix = Encoding.ASCII.GetBytes(data.Length.ToString(CultureInfo.InvariantCulture) + ":");
         byte[] result = new byte[prefix.Length + data.Length];
         Buffer.BlockCopy(prefix, 0, result, 0, prefix.Length);
         Buffer.BlockCopy(data, 0, result, prefix.Length, data.Length);
         return result;
     }
 
-    internal ValueString(string stringValue) => String = stringValue;
-
-    internal ValueString()
-    {
-    }
-
-    public void Parse(Stream s) => throw new TorrentException(
-        "Parse method not supported; the first byte must be passed into the string parse routine.");
-
-    public void Parse(Stream s, byte firstByte)
+    internal void Parse(Stream s, byte firstByte)
     {
         if (firstByte < (byte)'0' || firstByte > (byte)'9') throw new TorrentException(Strings.BencodeInvalidStringLength);
         int length = firstByte - '0';
         byte current;
         while ((current = BEncode.ReadByteChecked(s)) != (byte)':')
         {
-            if (firstByte == (byte)'0' || current < (byte)'0' || current > (byte)'9'
+            if (current < (byte)'0' || current > (byte)'9'
                 || length > (BEncode.MaxStringBytes - (current - '0')) / 10)
                 throw new TorrentException(Strings.BencodeInvalidExcessiveStringLength);
             length = checked(length * 10 + current - '0');
@@ -117,8 +99,8 @@ internal sealed class ValueString : IBEncodeValue
         if (length > BEncode.MaxStringBytes || (s.CanSeek && length > s.Length - s.Position))
             throw new TorrentException(Strings.BencodeTruncatedExcessiveBencodedString);
         data = new byte[length];
+        text = null;
         ReadExact(s, data, length);
-        v = Enc.GetString(data);
     }
 
     private static void ReadExact(Stream s, byte[] buffer, int length)
@@ -127,77 +109,36 @@ internal sealed class ValueString : IBEncodeValue
         while (read < length)
         {
             int n = s.Read(buffer, read, length - read);
-            if (n <= 0) throw new IncompleteTorrentData(Strings.TorrentTruncatedBencodedString);
+            if (n <= 0) throw new TorrentException(Strings.TorrentTruncatedBencodedString);
 
             read += n;
         }
     }
 }
 
+/// <summary>An integer, kept as written: a value nobody reads may be out of range without spoiling the rest.</summary>
 internal sealed class ValueNumber : IBEncodeValue
 {
-    private static readonly Encoding Enc = Encoding.Latin1;
-
-    private string v = "0";
-    private byte[] data = Enc.GetBytes("0");
-
-    internal string String
-    {
-        get => v;
-        set
-        {
-            v = value;
-            data = Enc.GetBytes(v);
-        }
-    }
-
-    internal long Integer
-    {
-        get => long.Parse(v, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture);
-        set => String = value.ToString(CultureInfo.InvariantCulture);
-    }
-
-    public byte[] Encode()
-    {
-        byte[] result = new byte[data.Length + 2];
-        result[0] = (byte)'i';
-        Buffer.BlockCopy(data, 0, result, 1, data.Length);
-        result[data.Length + 1] = (byte)'e';
-        return result;
-    }
-
-    internal ValueNumber(long number) => Integer = number;
-
     internal ValueNumber()
     {
     }
 
-    public void Parse(Stream s)
-    {
-        string buffer = string.Empty;
-        char current = (char)BEncode.ReadByteChecked(s);
-        while (current != 'e')
-        {
-            if (buffer.Length >= 20 || (current != '-' && (current < '0' || current > '9')))
-                throw new TorrentException(Strings.BencodeInvalidBencodedInteger);
-            buffer += current.ToString();
-            current = (char)BEncode.ReadByteChecked(s);
-        }
+    internal ValueNumber(long number) => String = number.ToString(CultureInfo.InvariantCulture);
 
-        ReadOnlySpan<char> digits = buffer.AsSpan();
-        bool negative = digits.Length > 0 && digits[0] == '-';
-        if (negative) digits = digits[1..];
-        if (digits.Length == 0 || (digits[0] == '0' && (digits.Length != 1 || negative))
-            || !long.TryParse(buffer, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out long number))
-            throw new TorrentException(Strings.BencodeInvalidExcessiveBencodedInteger);
-        Integer = number;
-    }
+    internal string String { get; init; } = "0";
+
+    /// <summary>The value, or the nearest one that fits: it often comes from a peer, which may send anything.</summary>
+    internal long Integer => long.TryParse(String, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out long number)
+        ? number : String.StartsWith('-') ? long.MinValue : long.MaxValue;
+
+    public byte[] Encode() => Encoding.ASCII.GetBytes("i" + String + "e");
 }
 
 internal static class BEncode
 {
     internal const int MaxStringBytes = 8 * 1024 * 1024;
     internal const int MaxNodes = 262144;
+    private const int MaxIntegerCharacters = 32;
     [ThreadStatic] private static int nesting;
     [ThreadStatic] private static int nodes;
 
@@ -205,10 +146,7 @@ internal static class BEncode
     internal static byte ReadByteChecked(Stream s)
     {
         int b = s.ReadByte();
-        if (b < 0)
-        {
-            throw new IncompleteTorrentData(Strings.BencodeTruncated);
-        }
+        if (b < 0) throw new TorrentException(Strings.BencodeTruncated);
 
         return (byte)b;
     }
@@ -229,27 +167,39 @@ internal static class BEncode
         try
         {
             CountNode();
-            char first = (char)firstByte;
-            IBEncodeValue v = first switch
+            switch (firstByte)
             {
-                'd' => new ValueDictionary(),
-                'l' => new ValueList(),
-                'i' => new ValueNumber(),
-                _ => new ValueString(),
-            };
-
-            if (v is ValueString vs)
-            {
-                vs.Parse(d, (byte)first);
+                case (byte)'d':
+                    ValueDictionary dictionary = new();
+                    dictionary.Parse(d);
+                    return dictionary;
+                case (byte)'l':
+                    ValueList list = new();
+                    list.Parse(d);
+                    return list;
+                case (byte)'i':
+                    return ReadNumber(d);
+                default:
+                    ValueString text = new();
+                    text.Parse(d, firstByte);
+                    return text;
             }
-            else
-            {
-                v.Parse(d);
-            }
-
-            return v;
         }
         finally { nesting--; }
+    }
+
+    private static ValueNumber ReadNumber(Stream s)
+    {
+        StringBuilder digits = new();
+        for (char current = (char)ReadByteChecked(s); current != 'e'; current = (char)ReadByteChecked(s))
+        {
+            if (digits.Length >= MaxIntegerCharacters || (!char.IsAsciiDigit(current) && (current != '-' || digits.Length != 0)))
+                throw new TorrentException(Strings.BencodeInvalidBencodedInteger);
+            digits.Append(current);
+        }
+
+        string text = digits.ToString();
+        return text is "" or "-" ? throw new TorrentException(Strings.BencodeInvalidBencodedInteger) : new ValueNumber { String = text };
     }
 
     internal static void CountNode()

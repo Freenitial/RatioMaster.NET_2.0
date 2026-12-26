@@ -1,8 +1,5 @@
 namespace RatioMaster.Services;
 
-using System;
-using System.Threading;
-
 /// <summary>
 /// Tracks how many tabs are currently running, and raises <see cref="ActiveChanged"/> on the 0↔1 edges.
 ///

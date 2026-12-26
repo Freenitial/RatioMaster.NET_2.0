@@ -1,13 +1,8 @@
 namespace RatioMaster.Services;
 
-using System;
-using System.Collections.Generic;
-using System.IO;
 using System.IO.Pipes;
-using System.Linq;
+using System.Runtime.InteropServices;
 using System.Text;
-using System.Threading;
-using System.Threading.Tasks;
 
 /// <summary>
 /// Keeps RatioMaster to ONE process per user session. A second process is never what the user wants here:
@@ -18,7 +13,7 @@ using System.Threading.Tasks;
 ///
 /// <para>Desktop only: this lives in <c>Program.cs</c>'s path, which is excluded from the Android build.</para>
 /// </summary>
-internal static class SingleInstance
+internal static partial class SingleInstance
 {
     // Windows scopes the unprefixed mutex name to the interactive session.
     // Pipe connections are restricted to the current user.
@@ -68,6 +63,9 @@ internal static class SingleInstance
     internal static void SignalExistingInstance(IReadOnlyList<string> files)
     {
         byte[] request = EncodeRequest(files);
+
+        // Windows lets only the process the user just started bring a window to the front: pass that right on.
+        if (OperatingSystem.IsWindows()) AllowSetForegroundWindow(AnyProcess);
         System.Diagnostics.Stopwatch elapsed = System.Diagnostics.Stopwatch.StartNew();
         while (elapsed.Elapsed < TimeSpan.FromSeconds(15))
         {
@@ -85,6 +83,12 @@ internal static class SingleInstance
             if (!InstanceExists()) return;
         }
     }
+
+    private const int AnyProcess = -1;
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool AllowSetForegroundWindow(int processId);
 
     private static bool InstanceExists()
     {
@@ -206,16 +210,9 @@ internal static class SingleInstance
         if (await stream.ReadAsync(kind, cancellationToken).ConfigureAwait(false) != 1) return null;
         if (kind[0] == ActivateOnly) return [];
         if (kind[0] != ActivateWithFiles) return null;
-        using MemoryStream payload = new();
-        byte[] buffer = new byte[8192];
-        int read;
-        while ((read = await stream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) > 0)
-        {
-            if (payload.Length + read > MaximumRequestBytes) return null;
-            payload.Write(buffer, 0, read);
-        }
+        if (await stream.ReadToEndAsync(MaximumRequestBytes, cancellationToken).ConfigureAwait(false) is not { } payload) return null;
         string text;
-        try { text = new UTF8Encoding(false, true).GetString(payload.ToArray()); }
+        try { text = new UTF8Encoding(false, true).GetString(payload); }
         catch (DecoderFallbackException) { return null; }
         return text.Split('\n', StringSplitOptions.RemoveEmptyEntries).Where(Path.IsPathFullyQualified).ToArray();
     }

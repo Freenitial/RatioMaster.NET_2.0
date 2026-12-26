@@ -1,14 +1,11 @@
 namespace RatioMaster.Engine;
 
-using System;
 using System.Buffers.Binary;
-using System.Collections.Generic;
 using System.Globalization;
-using System.IO;
-using System.Linq;
 using System.Net;
+using System.Security.Cryptography;
 using System.Text;
-using System.Threading;
+using RatioMaster.BitTorrent;
 using RatioMaster.Models;
 
 /// <summary>What the listener knows about one emulated torrent while answering its peers.</summary>
@@ -160,7 +157,7 @@ internal static class PeerWire
     internal static int[] PieceOrder(int pieceCount, ReadOnlySpan<byte> seed)
     {
         int[] order = Enumerable.Range(0, pieceCount).ToArray();
-        new Random(BinaryPrimitives.ReadInt32LittleEndian(System.Security.Cryptography.SHA256.HashData(seed))).Shuffle(order);
+        new Random(BinaryPrimitives.ReadInt32LittleEndian(SHA256.HashData(seed))).Shuffle(order);
         return order;
     }
 
@@ -174,27 +171,29 @@ internal static class PeerWire
     internal static void FillFullBitfield(Span<byte> bits, int pieceCount)
     {
         bits.Fill(255);
-        int remainder = pieceCount % 8;
-        if (remainder != 0) bits[^1] = (byte)(255 << (8 - remainder));
+        bits[^1] = LastFullByte(pieceCount);
     }
+
+    /// <summary>The last byte of a complete bitfield: the bits after the last piece stay clear.</summary>
+    internal static byte LastFullByte(int pieceCount) => pieceCount % 8 == 0 ? (byte)255 : (byte)(255 << (8 - pieceCount % 8));
 
     internal static int BitfieldBytes(int pieceCount) => (pieceCount + 7) / 8;
 
     /// <summary>Reads the extension number a peer assigned to <paramref name="name"/> in its own extension handshake.</summary>
     internal static int ReadExtensionId(ReadOnlySpan<byte> bencoded, string name)
     {
-        if (Decode(bencoded) is not BitTorrent.ValueDictionary root || !root.Contains("m")
-            || root["m"] is not BitTorrent.ValueDictionary map || !map.Contains(name)
-            || map[name] is not BitTorrent.ValueNumber number) return 0;
+        if (Decode(bencoded) is not ValueDictionary root || !root.Contains("m")
+            || root["m"] is not ValueDictionary map || !map.Contains(name)
+            || map[name] is not ValueNumber number) return 0;
         return number.Integer is > 0 and < 256 ? (int)number.Integer : 0;
     }
 
     /// <summary>The metadata index a ut_metadata request asks for, when the message is a request (msg_type 0).</summary>
     internal static int? ReadMetadataRequest(ReadOnlySpan<byte> bencoded)
     {
-        if (Decode(bencoded) is not BitTorrent.ValueDictionary root
-            || !root.Contains("msg_type") || root["msg_type"] is not BitTorrent.ValueNumber type || type.Integer != 0
-            || !root.Contains("piece") || root["piece"] is not BitTorrent.ValueNumber piece || piece.Integer is < 0 or > int.MaxValue) return null;
+        if (Decode(bencoded) is not ValueDictionary root
+            || !root.Contains("msg_type") || root["msg_type"] is not ValueNumber type || type.Integer != 0
+            || !root.Contains("piece") || root["piece"] is not ValueNumber piece || piece.Integer is < 0 or > int.MaxValue) return null;
         return (int)piece.Integer;
     }
 
@@ -219,14 +218,14 @@ internal static class PeerWire
         return ExtensionMessage(peerExtensionId, header.Encode());
     }
 
-    private static BitTorrent.IBEncodeValue? Decode(ReadOnlySpan<byte> bencoded)
+    private static IBEncodeValue? Decode(ReadOnlySpan<byte> bencoded)
     {
         try
         {
             using MemoryStream stream = new(bencoded.ToArray(), writable: false);
-            return BitTorrent.BEncode.Parse(stream);
+            return BEncode.Parse(stream);
         }
-        catch (Exception error) when (error is BitTorrent.TorrentException or FormatException or OverflowException or IOException)
+        catch (Exception error) when (error is TorrentException or FormatException or OverflowException or IOException)
         {
             return null;
         }

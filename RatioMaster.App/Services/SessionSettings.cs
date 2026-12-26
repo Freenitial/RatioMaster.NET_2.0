@@ -49,5 +49,4 @@ internal static class SessionSettings
         ProxyKind.Socks5 => "Socks5",
         _ => "None",
     };
-
 }

@@ -20,7 +20,6 @@ public static partial class Strings
     public static string LogUpdatingInterval(int seconds) => F1("Updating interval: {0}", seconds);
     public static string LogWillRetry(int seconds) => F1("Will retry in {0} seconds.", seconds);
     public static string LogLeechersBack => T("Leechers available: upload resumed.");
-    public static string PeersUnreadable(string detail) => F1("Error parsing peers: {0}", detail);
     public static string ScrapeUnavailable(string detail) => F1("Scrape unavailable: {0}", detail);
 
     public static string AlertPausedByYou => T("Paused by you.");
@@ -32,8 +31,6 @@ public static partial class Strings
     public static string TrackerWarning(string message) => F1("Tracker warning: {0}", message);
     public static string TrackerError(string message) => F1("Tracker error: {0}", message);
     public static string CompletionRefused(string message) => F1("The tracker refused the completed announce ({0}). It will be sent again.", message);
-    public static string TrackerDelayUnrepresentable => T("The tracker delay cannot be represented by the session clock.");
-    public static string TrackerDelayOutOfRange(string name) => F1("Tracker {0} is outside the supported integer-second range; automatic announces have been stopped.", name);
     public static string TrackerIdIgnored => T("Tracker ID ignored: expected at most 1024 bytes.");
     public static string TrackerNoResponse => T("No usable response from tracker.");
     public static string TrackerHttpStatus(int status) => F1("Tracker returned HTTP {0}.", status);
@@ -44,7 +41,6 @@ public static partial class Strings
 
     public static string StatusStopped => T("Stopped");
     public static string StoppedSessionError => T("Stopped: session error");
-    public static string StoppedScheduleError => T("Stopped: tracker schedule error");
     public static string StoppedTrackerRejection(string message) => F1("Stopped: tracker rejection - {0}", message);
     public static string StoppedSeedersBelow => T("Stopped: seeders below threshold");
     public static string StoppedLeechersBelow => T("Stopped: leechers below threshold");

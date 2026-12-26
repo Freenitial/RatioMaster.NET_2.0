@@ -10,6 +10,13 @@
 
   <UserControl.Resources>
     <ResourceDictionary>
+      <!-- Some words are long in some languages: they shrink a little rather than lose a letter. -->
+      <DataTemplate x:Key="ShrinkingLabel" x:DataType="x:String">
+        <Viewbox StretchDirection="DownOnly">
+          <!-- Unlike a TextBlock, it keeps the colour and the size of its button. -->
+          <AccessText Text="{Binding}"/>
+        </Viewbox>
+      </DataTemplate>
       <ResourceDictionary.MergedDictionaries>
         <ResourceInclude Source="/Styles/TerminalScrollBars.axaml"/>
       </ResourceDictionary.MergedDictionaries>
@@ -32,13 +39,15 @@
       <Setter Property="FontWeight" Value="Bold"/>
       <Setter Property="Foreground" Value="{DynamicResource StateWarningBrush}"/>
     </Style>
-    <!-- Pulsing red frame overlaid on the torrent-file input while it is empty. -->
+    <!-- Frame drawn over the field to look at. It pulses for ten seconds, then stays lit: each step of an animation
+         draws the window again, by the processor alone on Windows. -->
     <Style Selector="Border.pulseoverlay">
       <Setter Property="Opacity" Value="0"/>
     </Style>
     <Style Selector="Border.pulseoverlay.pulse">
+      <Setter Property="Opacity" Value="1"/>
       <Style.Animations>
-        <Animation Duration="0:0:1.0" IterationCount="INFINITE" PlaybackDirection="Alternate" Easing="SineEaseInOut">
+        <Animation Duration="0:0:1.0" IterationCount="10" PlaybackDirection="Alternate" Easing="SineEaseInOut">
           <KeyFrame Cue="0%"><Setter Property="Opacity" Value="0.15"/></KeyFrame>
           <KeyFrame Cue="100%"><Setter Property="Opacity" Value="1.0"/></KeyFrame>
         </Animation>
@@ -51,6 +60,7 @@
       <Setter Property="VerticalAlignment" Value="Center"/>
     </Style>
     <Style Selector="TextBox.num">
+      <Setter Property="HorizontalAlignment" Value="Left"/>
       <Setter Property="Width" Value="72"/>
       <Setter Property="HorizontalContentAlignment" Value="Right"/>
     </Style>
@@ -104,8 +114,8 @@
       <Border Classes="group">
         <StackPanel Spacing="5">
           <TextBlock Classes="grouphead" Text="{x:Static loc:Strings.GroupTorrentFile}"/>
-          <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="6">
-            <Panel Grid.Column="0">
+          <Grid Name="FileGrid" ColumnDefinitions="*,Auto,Auto" ColumnSpacing="6" RowSpacing="6">
+            <Panel Name="FilePath" Grid.Column="0">
               <!-- Locked while a session runs: editing it would swap the tab's torrent state out from
                    under the engine, which keeps announcing the ORIGINAL info-hash. -->
               <TextBox Text="{Binding TorrentFilePath}" IsEnabled="{Binding InputsEnabled}" FlowDirection="LeftToRight"
@@ -115,9 +125,9 @@
                       BorderBrush="{DynamicResource StateErrorBrush}" BorderThickness="1.5"
                       CornerRadius="3" IsHitTestVisible="False"/>
             </Panel>
-            <Button Grid.Column="1" Content="{x:Static loc:Strings.Browse}" Click="OnBrowseClick" IsEnabled="{Binding InputsEnabled}"
+            <Button Name="BrowseButton" Grid.Column="1" HorizontalAlignment="Stretch" Content="{x:Static loc:Strings.Browse}" Click="OnBrowseClick" IsEnabled="{Binding InputsEnabled}"
                     ToolTip.Tip="{x:Static loc:Strings.BrowseTip}" AutomationProperties.Name="{x:Static loc:Strings.Browse}"/>
-            <Button Grid.Column="2" Content="{x:Static loc:Strings.AddFolder}" Classes="ghost" Click="OnAddFolderClick"
+            <Button Name="FolderButton" Grid.Column="2" Content="{x:Static loc:Strings.AddFolder}" Classes="ghost" Click="OnAddFolderClick"
                     ToolTip.Tip="{x:Static loc:Strings.AddFolderTip}" AutomationProperties.Name="{x:Static loc:Strings.AddFolder}"/>
           </Grid>
         </StackPanel>
@@ -135,7 +145,7 @@
             <TextBox   Grid.Row="1" Grid.Column="1" Text="{Binding HashHex}" IsReadOnly="True" FontFamily="{DynamicResource MonoFontFamily}"
                        FlowDirection="LeftToRight" AutomationProperties.Name="{x:Static loc:Strings.LabelHash}"/>
             <Border Name="SizeLabel" Grid.Row="2" Grid.Column="0" Classes="sizewarning"
-                    Classes.active="{Binding SmallTorrentWarning}" CornerRadius="5" Padding="5,2"
+                    Classes.active="{Binding SmallTorrentWarning}" CornerRadius="5" Padding="5,2" Margin="-5,0,0,0"
                     VerticalAlignment="Center" Cursor="Hand" ToolTip.Tip="{Binding SizeTip}" Tapped="OnSizeTipTapped">
               <StackPanel Orientation="Horizontal" Spacing="4">
                 <TextBlock Classes="label" Text="{x:Static loc:Strings.LabelSize}"/>
@@ -162,17 +172,17 @@
           <TextBlock Classes="grouphead" Text="{x:Static loc:Strings.GroupSpeed}"/>
           <!-- Left-aligned Auto columns: label / rate / checkbox line up vertically between the two rows,
                so the upload and download controls sit in the same three columns. -->
-          <Grid ColumnDefinitions="Auto,Auto,Auto" RowDefinitions="Auto,Auto" RowSpacing="6" ColumnSpacing="10"
+          <Grid Name="SpeedGrid" ColumnDefinitions="Auto,Auto,*" RowDefinitions="Auto,Auto" RowSpacing="6" ColumnSpacing="9"
                 HorizontalAlignment="Left">
             <TextBlock Grid.Row="0" Grid.Column="0" Classes="label" Text="{x:Static loc:Strings.LabelUploadSpeed}" VerticalAlignment="Center"/>
             <TextBox   Grid.Row="0" Grid.Column="1" Classes="num" Text="{Binding UploadSpeed}" behaviors:FieldValidation.Rule="Double"
                        AutomationProperties.Name="{x:Static loc:Strings.LabelUploadSpeed}"/>
-            <CheckBox  Grid.Row="0" Grid.Column="2" Content="{x:Static loc:Strings.Random}" IsChecked="{Binding RandomUpload}" VerticalAlignment="Center"
+            <CheckBox  Name="UploadRandom" Grid.Row="0" Grid.Column="2" Content="{x:Static loc:Strings.Random}" IsChecked="{Binding RandomUpload}" VerticalAlignment="Center" ContentTemplate="{StaticResource ShrinkingLabel}"
                        ToolTip.Tip="{x:Static loc:Strings.RandomUploadTip}"/>
-            <TextBlock Grid.Row="1" Grid.Column="0" Classes="label" Text="{x:Static loc:Strings.LabelDownloadSpeed}" VerticalAlignment="Center"/>
-            <TextBox   Grid.Row="1" Grid.Column="1" Classes="num" Text="{Binding DownloadSpeed}" behaviors:FieldValidation.Rule="Double"
+            <TextBlock Name="DownloadLabel" Grid.Row="1" Grid.Column="0" Classes="label" Text="{x:Static loc:Strings.LabelDownloadSpeed}" VerticalAlignment="Center"/>
+            <TextBox   Name="DownloadBox" Grid.Row="1" Grid.Column="1" Classes="num" Text="{Binding DownloadSpeed}" behaviors:FieldValidation.Rule="Double"
                        AutomationProperties.Name="{x:Static loc:Strings.LabelDownloadSpeed}"/>
-            <CheckBox  Grid.Row="1" Grid.Column="2" Content="{x:Static loc:Strings.Random}" IsChecked="{Binding RandomDownload}" VerticalAlignment="Center"
+            <CheckBox  Name="DownloadRandom" Grid.Row="1" Grid.Column="2" Content="{x:Static loc:Strings.Random}" IsChecked="{Binding RandomDownload}" VerticalAlignment="Center" ContentTemplate="{StaticResource ShrinkingLabel}"
                        ToolTip.Tip="{x:Static loc:Strings.RandomDownloadTip}"/>
           </Grid>
 
@@ -183,35 +193,45 @@
       <Border Classes="group">
         <StackPanel Spacing="6">
           <TextBlock Classes="grouphead" Text="{x:Static loc:Strings.GroupOptions}"/>
-          <Grid ColumnDefinitions="Auto,*,Auto,*" RowDefinitions="Auto,Auto,Auto" RowSpacing="6" ColumnSpacing="6">
+          <Grid Name="OptionsGrid" ColumnDefinitions="Auto,*,Auto,*" RowDefinitions="Auto,Auto,Auto" RowSpacing="6" ColumnSpacing="6">
             <TextBlock Grid.Row="0" Grid.Column="0" Classes="label" Text="{x:Static loc:Strings.LabelInterval}"/>
-            <TextBox   Grid.Row="0" Grid.Column="1" Text="{Binding IntervalText}" IsEnabled="{Binding InputsEnabled}" behaviors:FieldValidation.Rule="Int"
+            <TextBox   Grid.Row="0" Grid.Column="1" MinWidth="0" Padding="6,0" Text="{Binding IntervalText}" IsEnabled="{Binding InputsEnabled}" behaviors:FieldValidation.Rule="Int"
                        AutomationProperties.Name="{x:Static loc:Strings.LabelInterval}"/>
-            <TextBlock Grid.Row="0" Grid.Column="2" Classes="label" Text="{x:Static loc:Strings.LabelFinished}"/>
-            <TextBox   Grid.Row="0" Grid.Column="3" Text="{Binding FinishedText}" IsEnabled="{Binding InputsEnabled}" behaviors:FieldValidation.Rule="Double"
+            <TextBlock Name="FinishedLabel" Grid.Row="0" Grid.Column="2" Classes="label" Text="{x:Static loc:Strings.LabelFinished}"/>
+            <TextBox   Name="FinishedBox" Grid.Row="0" Grid.Column="3" MinWidth="0" Padding="6,0" Text="{Binding FinishedText}" IsEnabled="{Binding InputsEnabled}" behaviors:FieldValidation.Rule="Double"
                        ToolTip.Tip="{x:Static loc:Strings.FinishedTip}" AutomationProperties.Name="{x:Static loc:Strings.LabelFinished}"/>
 
-            <TextBlock Grid.Row="1" Grid.Column="0" Classes="label" Text="{x:Static loc:Strings.LabelClient}"/>
-            <ComboBox  Grid.Row="1" Grid.Column="1" ItemsSource="{Binding ClientFamilies}" AutomationProperties.Name="{x:Static loc:Strings.LabelClient}"
+            <TextBlock Name="ClientLabel" Grid.Row="1" Grid.Column="0" Classes="label" Text="{x:Static loc:Strings.LabelClient}"/>
+            <ComboBox  Name="ClientBox" Grid.Row="1" Grid.Column="1" ItemsSource="{Binding ClientFamilies}" AutomationProperties.Name="{x:Static loc:Strings.LabelClient}"
                        SelectedItem="{Binding SelectedFamily}" HorizontalAlignment="Stretch" IsEnabled="{Binding InputsEnabled}"/>
-            <TextBlock Grid.Row="1" Grid.Column="2" Classes="label" Text="{x:Static loc:Strings.LabelVersion}"/>
-            <ComboBox  Grid.Row="1" Grid.Column="3" ItemsSource="{Binding Versions}" AutomationProperties.Name="{x:Static loc:Strings.LabelVersion}"
+            <TextBlock Name="VersionLabel" Grid.Row="1" Grid.Column="2" Classes="label" Text="{x:Static loc:Strings.LabelVersion}"/>
+            <ComboBox  Name="VersionBox" Grid.Row="1" Grid.Column="3" ItemsSource="{Binding Versions}" AutomationProperties.Name="{x:Static loc:Strings.LabelVersion}"
                        SelectedItem="{Binding SelectedVersion}" HorizontalAlignment="Stretch" IsEnabled="{Binding InputsEnabled}"/>
 
-            <TextBlock Grid.Row="2" Grid.Column="0" Classes="label" Text="{x:Static loc:Strings.LabelStop}"/>
-            <ComboBox  Grid.Row="2" Grid.Column="1" ItemsSource="{Binding StopWhenOptions}" GotFocus="OnStopInteraction"
+            <TextBlock Name="StopLabel" Grid.Row="2" Grid.Column="0" Classes="label" Text="{x:Static loc:Strings.LabelStop}"/>
+            <ComboBox  Name="StopBox" Grid.Row="2" Grid.Column="1" Grid.ColumnSpan="2" ItemsSource="{Binding StopWhenOptions}" GotFocus="OnStopInteraction"
                        AutomationProperties.Name="{x:Static loc:Strings.LabelStop}"
-                       SelectedItem="{Binding SelectedStopOption}" HorizontalAlignment="Stretch" IsEnabled="{Binding InputsEnabled}"/>
-            <StackPanel Grid.Row="2" Grid.Column="3" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                       SelectedItem="{Binding SelectedStopOption}" HorizontalAlignment="Stretch" IsEnabled="{Binding InputsEnabled}">
+              <ComboBox.ItemTemplate>
+                <DataTemplate x:DataType="vm:StopOption">
+                  <Viewbox StretchDirection="DownOnly" HorizontalAlignment="Left"><TextBlock Text="{Binding Label}"/></Viewbox>
+                </DataTemplate>
+              </ComboBox.ItemTemplate>
+            </ComboBox>
+            <Grid Name="StopLimit" Grid.Row="2" Grid.Column="3" ColumnSpacing="6" VerticalAlignment="Center">
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" MaxWidth="60"/>
+                <ColumnDefinition Width="Auto"/>
+              </Grid.ColumnDefinitions>
               <Panel>
-                <TextBox Width="60" Text="{Binding StopValue}" IsVisible="{Binding StopValueVisible}" AutomationProperties.Name="{x:Static loc:Strings.StopValueName}"
+                <TextBox MinWidth="0" Padding="5,0" Text="{Binding StopValue}" IsVisible="{Binding StopValueVisible}" AutomationProperties.Name="{x:Static loc:Strings.StopValueName}"
                          IsEnabled="{Binding InputsEnabled}" GotFocus="OnStopInteraction" behaviors:FieldValidation.Rule="Double"/>
                 <Border Classes="pulseoverlay" Classes.pulse="{Binding StopValuePulsing}"
                         BorderBrush="{DynamicResource StateErrorBrush}" BorderThickness="1.5"
                         CornerRadius="3" IsHitTestVisible="False"/>
               </Panel>
-              <TextBlock Classes="mini" Text="{Binding StopUnit}" IsVisible="{Binding StopUnitVisible}" VerticalAlignment="Center"/>
-            </StackPanel>
+              <TextBlock Grid.Column="1" Classes="mini" Text="{Binding StopUnit}" IsVisible="{Binding StopUnitVisible}" VerticalAlignment="Center"/>
+            </Grid>
           </Grid>
         </StackPanel>
       </Border>
@@ -220,19 +240,19 @@
       <Border Name="CustomClientCard" Classes="group">
         <StackPanel Spacing="6">
           <TextBlock Classes="grouphead" Text="{x:Static loc:Strings.GroupIdentity}"/>
-          <Grid ColumnDefinitions="Auto,*,Auto,Auto" RowDefinitions="Auto,Auto" RowSpacing="6" ColumnSpacing="6">
+          <Grid Name="IdentityGrid" ColumnDefinitions="Auto,*,Auto,108" RowDefinitions="Auto,Auto" RowSpacing="6" ColumnSpacing="6">
             <TextBlock Grid.Row="0" Grid.Column="0" Classes="label" Text="{x:Static loc:Strings.LabelKey}"/>
-            <TextBox   Grid.Row="0" Grid.Column="1" Text="{Binding CustomKey}" IsEnabled="{Binding InputsEnabled}" FontFamily="{DynamicResource MonoFontFamily}"
+            <TextBox   Name="KeyBox" Grid.Row="0" Grid.Column="1" Text="{Binding CustomKey}" IsEnabled="{Binding InputsEnabled}" FontFamily="{DynamicResource MonoFontFamily}"
                        FlowDirection="LeftToRight" AutomationProperties.Name="{x:Static loc:Strings.LabelKey}"/>
-            <TextBlock Grid.Row="0" Grid.Column="2" Classes="label" Text="{x:Static loc:Strings.LabelPort}"/>
-            <TextBox   Grid.Row="0" Grid.Column="3" Width="96" Text="{Binding CustomPort}" PlaceholderText="{Binding PortPlaceholder}"
+            <TextBlock Name="PortLabel" Grid.Row="0" Grid.Column="2" Classes="label" Text="{x:Static loc:Strings.LabelPort}"/>
+            <TextBox   Name="PortBox" Grid.Row="0" Grid.Column="3" MinWidth="0" Padding="6,0" Text="{Binding CustomPort}" PlaceholderText="{Binding PortPlaceholder}"
                        IsEnabled="{Binding InputsEnabled}" behaviors:FieldValidation.Rule="Int" FlowDirection="LeftToRight"
                        ToolTip.Tip="{x:Static loc:Strings.PortTip}" AutomationProperties.Name="{x:Static loc:Strings.LabelPort}"/>
             <TextBlock Grid.Row="1" Grid.Column="0" Classes="label" Text="{x:Static loc:Strings.LabelPeerId}"/>
-            <TextBox   Grid.Row="1" Grid.Column="1" Text="{Binding CustomPeerId}" IsEnabled="{Binding InputsEnabled}" FontFamily="{DynamicResource MonoFontFamily}"
+            <TextBox   Name="PeerIdBox" Grid.Row="1" Grid.Column="1" Text="{Binding CustomPeerId}" IsEnabled="{Binding InputsEnabled}" FontFamily="{DynamicResource MonoFontFamily}"
                        FlowDirection="LeftToRight" AutomationProperties.Name="{x:Static loc:Strings.LabelPeerId}"/>
-            <TextBlock Grid.Row="1" Grid.Column="2" Classes="label" Text="{x:Static loc:Strings.LabelPeers}"/>
-            <TextBox   Grid.Row="1" Grid.Column="3" Width="96" Text="{Binding CustomPeers}" PlaceholderText="{Binding PeersPlaceholder}"
+            <TextBlock Name="PeersLabel" Grid.Row="1" Grid.Column="2" Classes="label" Text="{x:Static loc:Strings.LabelPeers}"/>
+            <TextBox   Name="PeersBox" Grid.Row="1" Grid.Column="3" MinWidth="0" Padding="6,0" Text="{Binding CustomPeers}" PlaceholderText="{Binding PeersPlaceholder}"
                        IsEnabled="{Binding InputsEnabled}" behaviors:FieldValidation.Rule="Int" FlowDirection="LeftToRight"
                        ToolTip.Tip="{x:Static loc:Strings.PeersTip}" AutomationProperties.Name="{x:Static loc:Strings.LabelPeers}"/>
           </Grid>
@@ -270,22 +290,22 @@
       <Border Grid.Row="1" Classes="group">
         <StackPanel Spacing="6">
           <TextBlock Classes="grouphead" Text="{x:Static loc:Strings.GroupProxy}"/>
-          <Grid ColumnDefinitions="Auto,110,Auto,*,Auto,64" RowDefinitions="Auto,Auto" RowSpacing="6" ColumnSpacing="6">
+          <Grid Name="ProxyGrid" ColumnDefinitions="Auto,118,Auto,*,Auto,64" RowDefinitions="Auto,Auto" RowSpacing="6" ColumnSpacing="6">
             <TextBlock Grid.Row="0" Grid.Column="0" Classes="label" Text="{x:Static loc:Strings.LabelProxyType}"/>
             <ComboBox Grid.Row="0" Grid.Column="1" Name="ProxyTypeBox" ItemsSource="{Binding ProxyTypes}" SelectedItem="{Binding SelectedProxyOption}"
                       HorizontalAlignment="Stretch" IsEnabled="{Binding InputsEnabled}" AutomationProperties.Name="{x:Static loc:Strings.LabelProxyType}"/>
-            <TextBlock Grid.Row="0" Grid.Column="2" Classes="label" Text="{x:Static loc:Strings.LabelProxyHost}"/>
-            <TextBox Grid.Row="0" Grid.Column="3" Name="ProxyHostBox" Text="{Binding ProxyHost}" IsEnabled="{Binding InputsEnabled}" FlowDirection="LeftToRight"
+            <TextBlock Name="ProxyHostLabel" Grid.Row="0" Grid.Column="2" Classes="label" Text="{x:Static loc:Strings.LabelProxyHost}"/>
+            <TextBox Grid.Row="0" Grid.Column="3" Name="ProxyHostBox" MinWidth="0" Text="{Binding ProxyHost}" IsEnabled="{Binding InputsEnabled}" FlowDirection="LeftToRight"
                      AutomationProperties.Name="{x:Static loc:Strings.LabelProxyHost}"/>
-            <TextBlock Grid.Row="0" Grid.Column="4" Classes="label" Text="{x:Static loc:Strings.LabelPort}"/>
-            <TextBox Grid.Row="0" Grid.Column="5" Name="ProxyPortBox" Text="{Binding ProxyPort}" IsEnabled="{Binding InputsEnabled}" behaviors:FieldValidation.Rule="Int"
+            <TextBlock Name="ProxyPortLabel" Grid.Row="0" Grid.Column="4" Classes="label" Text="{x:Static loc:Strings.LabelPort}"/>
+            <TextBox Grid.Row="0" Grid.Column="5" Name="ProxyPortBox" MinWidth="0" Text="{Binding ProxyPort}" IsEnabled="{Binding InputsEnabled}" behaviors:FieldValidation.Rule="Int"
                      FlowDirection="LeftToRight" AutomationProperties.Name="{x:Static loc:Strings.ProxyPortName}"/>
-            <Grid Grid.Row="1" Grid.ColumnSpan="6" ColumnDefinitions="Auto,*,Auto,*" ColumnSpacing="6">
+            <Grid Name="ProxyLogin" Grid.Row="1" Grid.ColumnSpan="6" ColumnDefinitions="Auto,*,Auto,*" ColumnSpacing="6">
               <TextBlock Grid.Column="0" Classes="label" Text="{x:Static loc:Strings.LabelProxyUser}"/>
-              <TextBox Grid.Column="1" Name="ProxyUserBox" Text="{Binding ProxyUser}" IsEnabled="{Binding InputsEnabled}" FlowDirection="LeftToRight"
+              <TextBox Grid.Column="1" Name="ProxyUserBox" MinWidth="0" Text="{Binding ProxyUser}" IsEnabled="{Binding InputsEnabled}" FlowDirection="LeftToRight"
                        AutomationProperties.Name="{x:Static loc:Strings.LabelProxyUser}"/>
               <TextBlock Grid.Column="2" Classes="label" Text="{x:Static loc:Strings.LabelProxyPassword}"/>
-              <TextBox Grid.Column="3" Name="ProxyPassBox" Text="{Binding ProxyPass}" PasswordChar="•" IsEnabled="{Binding InputsEnabled}" FlowDirection="LeftToRight"
+              <TextBox Grid.Column="3" Name="ProxyPassBox" MinWidth="0" Text="{Binding ProxyPass}" PasswordChar="•" IsEnabled="{Binding InputsEnabled}" FlowDirection="LeftToRight"
                        AutomationProperties.Name="{x:Static loc:Strings.LabelProxyPassword}"/>
             </Grid>
           </Grid>
@@ -295,11 +315,13 @@
       <!-- The terminal fills the activity space below the fixed graph viewport. -->
       <Border Name="ActivityCard" Grid.Row="2" Classes="group">
         <Grid Name="ActivityGrid" RowDefinitions="Auto,70,*,27">
-          <Grid Grid.Row="0" ColumnDefinitions="Auto,*,Auto">
-            <TextBlock Grid.Column="0" Classes="grouphead" Text="{x:Static loc:Strings.GroupActivity}" VerticalAlignment="Center" Margin="0"/>
-            <CheckBox Grid.Column="1" Content="{x:Static loc:Strings.EnableLog}" IsChecked="{Binding EnableLog}" Margin="14,0,0,0" VerticalAlignment="Center"
-                      ToolTip.Tip="{x:Static loc:Strings.EnableLogTip}"/>
-            <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="6">
+          <views:OneOrTwoRowsPanel Grid.Row="0">
+            <Grid ColumnDefinitions="Auto,*" ColumnSpacing="14" VerticalAlignment="Center">
+              <TextBlock Classes="grouphead" Text="{x:Static loc:Strings.GroupActivity}" VerticalAlignment="Center" Margin="0"/>
+              <CheckBox Grid.Column="1" Content="{x:Static loc:Strings.EnableLog}" IsChecked="{Binding EnableLog}" VerticalAlignment="Center"
+                        ToolTip.Tip="{x:Static loc:Strings.EnableLogTip}"/>
+            </Grid>
+            <StackPanel Orientation="Horizontal" Spacing="6" HorizontalAlignment="Right">
               <Button Content="{x:Static loc:Strings.Clear}" Classes="ghost" Command="{Binding ClearLogCommand}" ToolTip.Tip="{x:Static loc:Strings.ClearTip}"/>
               <Button Content="{x:Static loc:Strings.Save}" Classes="ghost" Click="OnSaveLogClick" ToolTip.Tip="{x:Static loc:Strings.SaveLogTip}"/>
               <Button Content="⋯" Classes="ghost" Padding="5,0" MinWidth="26" ToolTip.Tip="{x:Static loc:Strings.LogOptions}"
@@ -317,7 +339,7 @@
                 </Button.Flyout>
               </Button>
             </StackPanel>
-          </Grid>
+          </views:OneOrTwoRowsPanel>
 
           <!-- Fixed graph viewport inside the scrollable page. Time flows left to right in every language. -->
           <Border Name="GraphBorder" Grid.Row="1" MinHeight="64" Background="{DynamicResource LogBgBrush}" BorderBrush="{DynamicResource DarkBorderFaintBrush}"
@@ -356,12 +378,14 @@
       <Grid Name="ActionBar" Grid.Row="3" ColumnDefinitions="*,*,*,*" RowDefinitions="44" VerticalAlignment="Bottom" ColumnSpacing="6" RowSpacing="6">
         <Panel Grid.Column="0">
           <Button Classes="accent action" Content="{Binding PrimaryActionText}" Classes.paused="{Binding IsPaused}" Command="{Binding StartCommand}"
+                  ContentTemplate="{StaticResource ShrinkingLabel}"
                   HorizontalAlignment="Stretch" VerticalAlignment="Stretch" MinHeight="44" ToolTip.Tip="{x:Static loc:Strings.StartTip}"/>
           <Border Classes="pulseoverlay" Classes.pulse="{Binding StartButtonPulsing}"
                   BorderBrush="{DynamicResource StateErrorBrush}" BorderThickness="2"
                   CornerRadius="4" IsHitTestVisible="False"/>
         </Panel>
         <Button Grid.Column="1" Classes="danger action" Content="{x:Static loc:Strings.ActionStop}" Command="{Binding StopCommand}"
+                ContentTemplate="{StaticResource ShrinkingLabel}"
                 HorizontalAlignment="Stretch" VerticalAlignment="Stretch" MinHeight="44" ToolTip.Tip="{x:Static loc:Strings.StopTip}"/>
         <Button Grid.Column="2" Classes="action adaptive-label" Command="{Binding ManualUpdateCommand}" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" MinHeight="44"
                 ToolTip.Tip="{Binding ManualUpdateHint}" ToolTip.ShowOnDisabled="True" AutomationProperties.Name="{x:Static loc:Strings.ActionManualUpdate}">

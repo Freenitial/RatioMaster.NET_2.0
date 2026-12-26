@@ -8,6 +8,8 @@ using Avalonia.Input;
 using Avalonia.Media;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
+using RatioMaster.BitTorrent;
+using RatioMaster.Engine;
 using RatioMaster.Services;
 using RatioMaster.Models;
 using RatioMaster.ViewModels;
@@ -17,11 +19,29 @@ internal static class UiSelfTest
 {
     internal static int Run()
     {
+        string cache = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "rm-ui-test-" + Guid.NewGuid().ToString("N"));
+        string usualLocation = TorrentCache.Location;
+        TorrentCache.Location = cache;
+        try { return RunChecks(); }
+        finally
+        {
+            TorrentCache.Location = usualLocation;
+            if (System.IO.Directory.Exists(cache)) System.IO.Directory.Delete(cache, recursive: true);
+        }
+    }
+
+    private static int RunChecks()
+    {
         AppBuilder.Configure<App>().UseSkia().UseHeadless(new AvaloniaHeadlessPlatformOptions { UseHeadlessDrawing = false })
             .WithInterFont().SetupWithoutStarting();
+        // The application survives such an error and only reports it: here it must fail the run.
+        Exception? unexpected = null;
+        Dispatcher.UIThread.UnhandledException += (_, e) => unexpected ??= e.Exception;
         int count = 0;
         void Check(bool ok, string message) { if (!ok) throw new Exception(message); Console.WriteLine("[PASS] " + message); count++; }
-        void Pump(Window window) { Dispatcher.UIThread.RunJobs(); window.UpdateLayout(); Dispatcher.UIThread.RunJobs(); }
+
+        // Without a run loop, timers only advance when a job runs: the empty one makes sure there is one.
+        void Pump(Window window) { Dispatcher.UIThread.Post(() => { }); Dispatcher.UIThread.RunJobs(); window.UpdateLayout(); Dispatcher.UIThread.RunJobs(); }
         RatioTabViewModel vm = new("Test");
         RatioTabView view = new() { DataContext = vm };
         Window window = new() { Width = 1000, Height = 740, Content = view };
@@ -67,20 +87,20 @@ internal static class UiSelfTest
                     vm.LogText = ""; Pump(window);
                     Rect[] emptyBounds = LayoutBounds();
                     Size emptyExtent = outer.Extent;
-                    Size emptyDesired = ((Control)outer.Content!).DesiredSize;
+                    double emptyDesired = ((Control)outer.Content!).DesiredSize.Height;
                     foreach (string text in new[] { "Short log.", longLog, "" })
                     {
                         vm.LogText = text; Pump(window);
                         if (!LayoutBounds().SequenceEqual(emptyBounds) || outer.Extent != emptyExtent
-                            || ((Control)outer.Content!).DesiredSize != emptyDesired)
+                            || ((Control)outer.Content!).DesiredSize.Height != emptyDesired)
                         {
-                            Console.WriteLine($"[MEASURE] extent={emptyExtent} -> {outer.Extent}, desired={emptyDesired} -> {((Control)outer.Content!).DesiredSize}");
+                            Console.WriteLine($"[MEASURE] extent={emptyExtent} -> {outer.Extent}, desired={emptyDesired} -> {((Control)outer.Content!).DesiredSize.Height}");
                             for (int i = 0; i < layoutControls.Length; i++)
                                 Console.WriteLine($"[BOUNDS] {layoutControls[i].Name}: {emptyBounds[i]} -> {layoutControls[i].Bounds}");
                         }
                         Check(LayoutBounds().SequenceEqual(emptyBounds) && outer.Extent == emptyExtent
-                            && ((Control)outer.Content!).DesiredSize == emptyDesired,
-                            $"log length cannot resize content or its desired size at {width}x{viewportHeight} ({text.Length} chars)");
+                            && ((Control)outer.Content!).DesiredSize.Height == emptyDesired,
+                            $"log length cannot resize content or its desired height at {width}x{viewportHeight} ({text.Length} chars)");
                     }
                     vm.LogText = longLog; Pump(window);
                     ScrollViewer scroll = log.GetVisualDescendants().OfType<ScrollViewer>().First();
@@ -153,11 +173,11 @@ internal static class UiSelfTest
             }
             Rect[] idleBounds = LayoutBounds();
             vm.IsRunning = true; vm.IsPaused = true;
-            vm.SetAlert(TabAlertLevel.Warning, new string('W', 300)); Pump(window);
+            vm.SetAlert(AlertLevel.Warning, new string('W', 300)); Pump(window);
             Check(LayoutBounds().SequenceEqual(idleBounds) && ReferenceEquals(terminal.Child, log)
                 && view.FindControl<TextBlock>("SessionAlert")!.Text == vm.AlertMessage && terminalScroll.Viewport.Height > 0,
                 "session alerts appear below the terminal without consuming its viewport");
-            vm.IsRunning = false; vm.IsPaused = false; vm.SetAlert(TabAlertLevel.None, ""); Pump(window);
+            vm.IsRunning = false; vm.IsPaused = false; vm.SetAlert(AlertLevel.None, ""); Pump(window);
             Check(LayoutBounds().SequenceEqual(idleBounds), "clearing session alerts preserves column geometry");
             Check(!view.GetVisualDescendants().OfType<NumericUpDown>().Any(), "no next-update percentage controls");
             double Y(string name) => view.FindControl<Control>(name)!.TranslatePoint(default, view)!.Value.Y;
@@ -170,11 +190,11 @@ internal static class UiSelfTest
             Check(vm.PrimaryActionText == "Pause" && primary.IsEnabled, "running primary action is enabled Pause");
             vm.IsPaused = true; Pump(window);
             Check(vm.PrimaryActionText == "Resume" && primary.IsEnabled, "manual pause exposes enabled Resume");
-            vm.SetAlert(TabAlertLevel.Warning, "Paused by you."); Pump(window);
+            vm.SetAlert(AlertLevel.Warning, "Paused by you."); Pump(window);
             Check(view.FindControl<TextBlock>("SessionAlert")!.Text == "Paused by you.", "manual pause uses the common alert below the terminal");
             Check(primary.Background is ISolidColorBrush bg && bg.Color == ((ISolidColorBrush)view.FindResource("StateWarningBrush")!).Color, "Resume has yellow background");
             vm.IsPaused = false; vm.UploadPausedNoLeechers = true; Pump(window);
-            vm.SetAlert(TabAlertLevel.Warning, "Paused: no leechers."); Pump(window);
+            vm.SetAlert(AlertLevel.Warning, "Paused: no leechers."); Pump(window);
             Check(view.FindControl<TextBlock>("SessionAlert")!.Text == "Paused: no leechers." && vm.PrimaryActionText == "Pause", "automatic pause uses the same alert without impersonating user pause");
             vm.IsAnnouncing = false;
             vm.ManualUpdateCommand.Execute(null); Pump(window);
@@ -185,8 +205,16 @@ internal static class UiSelfTest
             vm.SmallTorrentWarning = true; vm.TorrentSize = "4.00 GB"; Pump(window);
             TextBox size = view.FindControl<TextBox>("SizeBox")!;
             Point point = size.TranslatePoint(new Point(8, 8), window)!.Value;
-            window.MouseDown(point, MouseButton.Left); window.MouseUp(point, MouseButton.Left); Pump(window);
-            Check(ToolTip.GetIsOpen(size), "size tooltip opens on touch/click");
+            foreach (int milliseconds in new[] { 0, 700 })
+            {
+                window.MouseMove(new Point(1, 1)); Pump(window);
+                window.MouseDown(point, MouseButton.Left);
+                for (int waited = 0; waited < milliseconds; waited += 50) { Thread.Sleep(50); Pump(window); }
+                window.MouseUp(point, MouseButton.Left); Pump(window);
+                Check(ToolTip.GetIsOpen(size), "size tooltip opens on touch/click, held " + milliseconds + " ms");
+                window.MouseDown(point, MouseButton.Left); window.MouseUp(point, MouseButton.Left); Pump(window);
+                Check(!ToolTip.GetIsOpen(size), "a second touch closes it");
+            }
             ToolTip.SetIsOpen(size, false);
             TerminalScrollBarSelfTest.Run(window, view, vm, Check);
             using MainWindowViewModel all = new(usePersistence: false);
@@ -234,7 +262,7 @@ internal static class UiSelfTest
             resume.IsPreparing = false;
             var metadata = TorrentFormatSelfTest.V2Fixture();
             resume.ApplyState(new TabState { TorrentHash = Convert.ToHexString(metadata.InfoHash), Uploaded = 12345, Downloaded = 3 });
-            resume.LoadTorrentMetadataFromBytes(TorrentFormatSelfTest.V2FixtureBytes());
+            resume.LoadTorrent(() => Torrent.Parse(TorrentFormatSelfTest.V2FixtureBytes()));
             Check(resume.CaptureState().Uploaded == 12345, "same torrent retains persisted counters");
             resume.HasFinished = true;
             resume.SeedersCountText = "5";
@@ -242,16 +270,26 @@ internal static class UiSelfTest
             resume.TotalTimeText = "12:34";
             resume.TimerText = "01:23";
             resume.NextUpdateCountdown = "00:01:23";
-            resume.LoadTorrentMetadataFromBytes([1, 2, 3]);
-            Check(!resume.HasFinished && resume.HashHex.Length == 0 && resume.AlertLevel == TabAlertLevel.Error
+            resume.LoadTorrent(() => Torrent.Parse([1, 2, 3]));
+            Check(!resume.HasFinished && resume.HashHex.Length == 0 && resume.AlertLevel == AlertLevel.Error
                 && resume.StatusText.StartsWith("Failed to load torrent:", StringComparison.Ordinal),
                 "invalid torrent selection clears successful completion and reports its current failure");
+            bool WaitLog(int lines)
+            {
+                for (int attempt = 0; attempt < 100 && resume.LogText.Split('\n').Length <= lines; attempt++) { Thread.Sleep(20); Pump(window); }
+                return resume.LogText.Split('\n').Length == lines + 1;
+            }
+            Check(WaitLog(1), "a failed load is written in the log");
+            int logUpdates = 0;
+            resume.PropertyChanged += (_, e) => { if (e.PropertyName == nameof(RatioTabViewModel.LogText)) logUpdates++; };
+            for (int line = 0; line < 5; line++) resume.LoadTorrent(() => Torrent.Parse([1, 2, 3]));
+            Check(WaitLog(6) && logUpdates == 1, "log lines arriving together are laid out once");
             Check(resume.SeedersCountText == "-" && resume.LeechersCountText == "-"
                 && resume.TotalTimeText == "00:00" && resume.TimerText == "idle" && resume.NextUpdateCountdown == "00:00:00",
                 "clearing torrent counters also clears the previous torrent's swarm and timing statistics");
-            resume.LoadTorrentMetadataFromBytes(TorrentFormatSelfTest.V2FixtureBytes());
+            resume.LoadTorrent(() => Torrent.Parse(TorrentFormatSelfTest.V2FixtureBytes()));
             Check(resume.CaptureState().Uploaded == 0, "invalid file clears unrelated resume counters");
-            Check(resume.AlertLevel == TabAlertLevel.None && resume.AlertMessage.Length == 0,
+            Check(resume.AlertLevel == AlertLevel.None && resume.AlertMessage.Length == 0,
                 "a valid torrent selection clears the preceding load failure");
             using MainWindowViewModel limited = new(usePersistence: false);
             for (int index = 1; index <= SessionRepository.MaxTabs; index++) limited.AddTabCommand.Execute(null);
@@ -268,12 +306,12 @@ internal static class UiSelfTest
                 resume.SetTorrentPath(reselectPath);
                 System.IO.File.WriteAllBytes(reselectPath, [1, 2, 3]);
                 resume.SetTorrentPath(reselectPath);
-                Check(resume.HashHex.Length == 0 && resume.AlertLevel == TabAlertLevel.Error,
+                Check(resume.HashHex.Length == 0 && resume.AlertLevel == AlertLevel.Error,
                     "reselecting the same path reloads its current bytes instead of retaining stale metadata");
             }
             finally { System.IO.File.Delete(reselectPath); }
             resume.ApplyState(new TabState { TorrentHash = new string('F', 40), Uploaded = 99, Downloaded = 3 });
-            resume.LoadTorrentMetadataFromBytes(TorrentFormatSelfTest.V2FixtureBytes());
+            resume.LoadTorrent(() => Torrent.Parse(TorrentFormatSelfTest.V2FixtureBytes()));
             Check(resume.CaptureState().Uploaded == 0, "different torrent cannot reuse saved counters");
             resume.ReleaseResources();
             resume.SetTorrentPath("closed-tab.torrent");
@@ -288,7 +326,7 @@ internal static class UiSelfTest
                 && identity.CustomPort == "43210" && identity.CustomPeers == "30",
                 "restoring a profile retains saved custom identity values");
             identity.SelectedFamily = "qBittorrent";
-            Check(identity.CustomPeerId.StartsWith("-qB5240-", StringComparison.Ordinal) && identity.CustomKey != "1234ABCD",
+            Check(identity.CustomPeerId.StartsWith("-qB5310-", StringComparison.Ordinal) && identity.CustomKey != "1234ABCD",
                 "changing client family always generates matching identity values");
             identity.CustomPeerId = "sentinel";
             identity.SelectedVersion = "5.0.3";
@@ -309,11 +347,11 @@ internal static class UiSelfTest
             reset.SetDefaultsCommand.Execute(null);
             Check(reset.LogText.Length == 0 && reset.GraphValues.All(value => value == 0), "Set defaults also clears terminal and graph");
             reset.SelectedStopWhen = RatioMaster.Engine.StopCondition.AfterTime;
-            var stopSettings = ((RatioMaster.Engine.IEngineHost)reset).StopCondition;
-            Check(stopSettings.Condition == RatioMaster.Engine.StopCondition.AfterTime && stopSettings.Value == "3600",
+            var stopSettings = ((IEngineHost)reset).StopCondition;
+            Check(stopSettings.Condition == RatioMaster.Engine.StopCondition.AfterTime && stopSettings.Value == 3600,
                 "live stop settings publish the condition and its threshold as one immutable pair");
             reset.StopValue = "120";
-            Check(((RatioMaster.Engine.IEngineHost)reset).StopCondition.Value == "120" && stopSettings.Value == "3600",
+            Check(((IEngineHost)reset).StopCondition.Value == 120 && stopSettings.Value == 3600,
                 "editing a stop threshold does not mutate a snapshot being read by the engine");
             Check(reset.CaptureState().Uploaded == 12345 && reset.CaptureState().Downloaded == 3,
                 "Set defaults preserves this torrent's saved counters");
@@ -324,7 +362,7 @@ internal static class UiSelfTest
             Check(reset.CaptureState().KeyIsGenerated == true, "explicit regeneration records generated-key provenance");
             reset.ApplyState(new TabState { Family = "Missing", Version = "1.2.3", CustomKey = "saved-custom", CustomPeerId = "saved-peer" });
             Check(reset.SelectedFamily == ClientCatalog.DefaultFamily && reset.SelectedVersion == ClientCatalog.DefaultVersion
-                && reset.CustomKey == "saved-custom" && reset.CustomPeerId == "saved-peer" && reset.AlertLevel == TabAlertLevel.Warning,
+                && reset.CustomKey == "saved-custom" && reset.CustomPeerId == "saved-peer" && reset.AlertLevel == AlertLevel.Warning,
                 "unknown profile falls back visibly while retaining custom identity");
             all.AddTabCommand.Execute(null);
             RatioTabViewModel neighbour = all.SelectedTab!;
@@ -354,6 +392,9 @@ internal static class UiSelfTest
                 Check(backBottom.Y <= main.Bounds.Height && all.ChangelogReleases.Count > 1
                     && all.ChangelogReleases[0].Version == AppInfo.Version, "changelog has the current release and a visible touch-sized Back button");
             }
+            Check(all.ChangelogReleases[0].Changes.All(item => item.HasTitle)
+                && ChangelogDocument.Parse("## 1.0\n- **Title** - one - [two](x)\n- Default button - improved") is [{ Changes: [{ Title: "Title", Description: "one - two" }, { HasTitle: false }] }],
+                "changelog titles are the bold ones, whatever dashes the sentences contain");
             Check(main.TryDismissDialog() && all.AboutOpen && !all.ChangelogOpen, "Back from changelog returns to the information panel");
             Check(main.TryDismissDialog() && !all.HasInfoOverlay, "the information panel can then be dismissed");
             foreach (double width in new[] { 1000.0, 360.0 })
@@ -402,6 +443,16 @@ internal static class UiSelfTest
             string? languageShots = Environment.GetEnvironmentVariable("RM_UI_LANGUAGE_SNAPSHOT_DIR");
             if (!string.IsNullOrWhiteSpace(languageShots)) FeatureSelfTest.LanguageSnapshots(languageShots,
                 Environment.GetEnvironmentVariable("RM_UI_LANGUAGES")?.Split(',', StringSplitOptions.RemoveEmptyEntries) ?? ["fr", "de", "ar", "ja"]);
+            Dispatcher.UIThread.RunJobs();
+            if (unexpected is not null) throw new Exception("An interface action failed.", unexpected);
+            string errorLog = System.IO.Path.Combine(SessionStore.SettingsDirectory, "errors.log");
+            bool logged = System.IO.File.Exists(errorLog);
+            Dispatcher.UIThread.Post(() => throw new InvalidOperationException("deliberate self-test error"));
+            Dispatcher.UIThread.RunJobs();
+            bool caught = unexpected is InvalidOperationException && System.IO.File.Exists(errorLog)
+                && System.IO.File.ReadAllText(errorLog).Contains("deliberate self-test error", StringComparison.Ordinal);
+            if (!logged) System.IO.File.Delete(errorLog);
+            Check(caught, "an unexpected interface error is recorded and the application goes on");
             Console.WriteLine($"{count} UI checks passed.");
             return 0;
         }

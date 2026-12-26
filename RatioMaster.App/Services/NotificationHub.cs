@@ -1,7 +1,5 @@
 namespace RatioMaster.Services;
 
-using System;
-
 /// <summary>Decouples "something notable happened" from the window that shows the toast.</summary>
 internal static class NotificationHub
 {

@@ -47,7 +47,7 @@
                             Classes.running="{Binding TabIsRunning}" Classes.paused="{Binding TabIsPaused}" Classes.finished="{Binding TabIsFinished}"
                             Command="{Binding $parent[ItemsControl].((vm:MainWindowViewModel)DataContext).SelectTabCommand}"
                             CommandParameter="{Binding}" AutomationProperties.Name="{Binding TabName}"
-                            ToolTip.Tip="{Binding TorrentFilePath}">
+                            ToolTip.Tip="{Binding TabTip}">
                       <StackPanel Orientation="Horizontal" Spacing="7" VerticalAlignment="Center">
                         <!-- Dot = this tab's state: grey idle, blue running, green finished, yellow warning, red error —
                              so a tab in trouble is visible from the strip even when it isn't selected. -->
@@ -76,8 +76,9 @@
         </Grid>
 
         <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="7" VerticalAlignment="Center" Margin="0,0,0,4">
-          <TextBlock Text="{x:Static loc:Strings.LocalIp}" Classes="label" VerticalAlignment="Center"/>
-          <TextBlock Text="{Binding LocalIp}" Classes="value" VerticalAlignment="Center" FlowDirection="LeftToRight"/>
+          <TextBlock Name="LocalIpLabel" Text="{x:Static loc:Strings.LocalIp}" Classes="label" VerticalAlignment="Center"/>
+          <TextBlock Text="{Binding LocalIp}" Classes="value" VerticalAlignment="Center" FlowDirection="LeftToRight"
+                     ToolTip.Tip="{x:Static loc:Strings.LocalIp}"/>
           <Button Content="ⓘ" Classes="ghost" Command="{Binding ShowAboutCommand}" ToolTip.Tip="{x:Static loc:Strings.AboutTip}"
                   AutomationProperties.Name="{x:Static loc:Strings.AboutTip}" Padding="6,2" MinWidth="30"/>
         </StackPanel>
@@ -129,7 +130,13 @@
             <StackPanel Spacing="4">
               <TextBlock Text="{x:Static loc:Strings.LanguageTitle}" Classes="label"/>
               <ComboBox Name="LanguageBox" ItemsSource="{Binding Languages}" SelectedItem="{Binding SelectedLanguage}"
-                        HorizontalAlignment="Stretch" AutomationProperties.Name="{x:Static loc:Strings.LanguageTitle}"/>
+                        HorizontalAlignment="Stretch" AutomationProperties.Name="{x:Static loc:Strings.LanguageTitle}">
+                <ComboBox.ItemTemplate>
+                  <DataTemplate x:DataType="vm:LanguageOption">
+                    <Viewbox StretchDirection="DownOnly" HorizontalAlignment="Left"><TextBlock Text="{Binding Label}"/></Viewbox>
+                  </DataTemplate>
+                </ComboBox.ItemTemplate>
+              </ComboBox>
             </StackPanel>
             <TextBlock Text="{Binding UpdateMessage}" TextWrapping="Wrap"/>
             <WrapPanel>

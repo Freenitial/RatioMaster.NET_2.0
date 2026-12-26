@@ -7,7 +7,6 @@ using System.Net.Sockets;
 using System.Text;
 using RatioMaster.BitTorrent;
 using RatioMaster.Engine;
-using RatioMaster.Services;
 using RatioMaster.Models;
 
 /// <summary>Deterministic session transitions and loopback-only listener isolation.</summary>
@@ -35,7 +34,11 @@ internal static class EngineLifecycleSelfTest
         await Check("peer log summaries bound allocation and preserve counts and byte order", PeerSummariesAsync);
         await Check("interval bounds and accepted minimum survive transport errors", IntervalBoundsAsync);
         await Check("tracker minima beyond one day delay regular announces until their deadline", LongTrackerMinimumAsync);
-        await Check("unrepresentable tracker delays stop without an early automatic retry", UnsupportedTrackerDelayAsync);
+        await Check("tracker delays that are not usable numbers are bounded or ignored", UnusableTrackerDelayAsync);
+        await Check("repeated failures are retried less and less often", RetryBackoffAsync);
+        await Check("a sleeping computer transfers nothing and announces on waking", SleepAsync);
+        await Check("a download alone with seeders does not upload to itself", OnlyLeecherAsync);
+        await Check("tracker refusals are readable in UTF-8 and single-byte encodings", RejectionTextAsync);
         await Check("completion precedes an objective stop and duration freezes", CompletionBeforeStopAsync);
         await Check("final completion or stop failure cannot mark an objective successful", FinalFailureAsync);
         await Check("failed completion retries completed before returning to regular announces", RetryCompletedAsync);
@@ -47,6 +50,8 @@ internal static class EngineLifecycleSelfTest
         await Check("listener collision, hash isolation and live cancellation", ListenerIsolationAsync);
         await Check("HTTP fragment removal, scrape, tracker ID, warnings and decode diagnostics", TrackerMetadataAsync);
         await Check("a refused completed is retried while running, and final after repeated refusals", RefusedCompletionAsync);
+        await Check("the alert of a refused completed replaces an earlier network error", RefusalAfterFailureAsync);
+        await Check("an error page is reported by its HTTP status", ErrorPageAsync);
         await Check("a pending completed is sent before stopped when the user stops", ManualStopCompletionAsync);
         await Check("announces report the transfer of this session, not the totals of earlier ones", SessionCountersAsync);
         await Check("public address parameters follow the profile and are escaped like its other values", AddressParametersAsync);
@@ -61,7 +66,7 @@ internal static class EngineLifecycleSelfTest
     {
         foreach ((double percent, long expected) in new[] { (0d, 0L), (50d, long.MaxValue / 2), (100d, long.MaxValue) })
         {
-            RatioEngine engine = new(new Host(), new ManualClock(), (_, _) => Task.FromResult(Response()), automaticTicks: false);
+            RatioEngine engine = new(new TestHost(), new ManualClock(), (_, _) => Task.FromResult(Response()), automaticTicks: false);
             try
             {
                 engine.Start(Configuration(total: long.MaxValue, finished: percent));
@@ -75,7 +80,7 @@ internal static class EngineLifecycleSelfTest
 
         foreach (double invalid in new[] { double.NaN, double.PositiveInfinity, double.NegativeInfinity })
         {
-            RatioEngine engine = new(new Host(), new ManualClock(), (_, _) => Task.FromResult(Response()), automaticTicks: false);
+            RatioEngine engine = new(new TestHost(), new ManualClock(), (_, _) => Task.FromResult(Response()), automaticTicks: false);
             bool rejected = false;
             try { engine.Start(Configuration(finished: invalid)); }
             catch (ArgumentException) { rejected = true; }
@@ -128,7 +133,7 @@ internal static class EngineLifecycleSelfTest
         ManualClock clock = new();
         ConcurrentQueue<string> events = new();
         int attempts = 0;
-        RatioEngine engine = new(new Host(), clock, (name, _) =>
+        RatioEngine engine = new(new TestHost(), clock, (name, _) =>
         {
             events.Enqueue(name);
             if (Interlocked.Increment(ref attempts) == 1) throw new IOException("fixture transport failure");
@@ -158,7 +163,7 @@ internal static class EngineLifecycleSelfTest
     {
         ManualClock clock = new();
         int mode = 0;
-        RatioEngine engine = new(new Host(), clock, (_, _) =>
+        RatioEngine engine = new(new TestHost(), clock, (_, _) =>
         {
             if (Volatile.Read(ref mode) == 2) throw new IOException("fixture retry");
             return Task.FromResult(Volatile.Read(ref mode) == 0 ? Response(interval: 999999, minimum: 172800) : Response(interval: 1, minimum: 400));
@@ -167,7 +172,7 @@ internal static class EngineLifecycleSelfTest
         {
             engine.Start(Configuration(interval: int.MinValue));
             await WaitStats(engine, stats => !stats.IsAnnouncing && stats.Seeders == 4);
-            Require(engine.GetStats().IntervalRemaining == 999999, "A supported tracker interval must not be shortened to the configurable one-day limit.");
+            Require(engine.GetStats().IntervalRemaining == 604800, "A tracker interval may exceed the configurable one-day limit, up to one week.");
             Volatile.Write(ref mode, 1);
             Require(!await engine.ManualUpdateAsync() && engine.GetStats().ManualUpdateWait == 172800,
                 "A manual update must wait for the tracker's minimum interval.");
@@ -186,11 +191,11 @@ internal static class EngineLifecycleSelfTest
 
     private static async Task LongTrackerMinimumAsync()
     {
-        foreach (int minimum in new[] { 172800, 999999 })
+        foreach (int minimum in new[] { 172800, 604800 })
         {
             ManualClock clock = new();
             ConcurrentQueue<string> events = new();
-            RatioEngine engine = new(new Host(), clock, (name, _) =>
+            RatioEngine engine = new(new TestHost(), clock, (name, _) =>
             {
                 events.Enqueue(name);
                 return Task.FromResult(Response(minimum: minimum));
@@ -215,35 +220,156 @@ internal static class EngineLifecycleSelfTest
         }
     }
 
-    private static async Task UnsupportedTrackerDelayAsync()
+    private static async Task UnusableTrackerDelayAsync()
     {
-        foreach ((string field, string value) in new[]
+        foreach ((string field, string value, int expected) in new[]
         {
-            ("interval", "2147483648"), ("min interval", "999999999999999999999999999"),
+            ("interval", "2147483648", 604800), ("min interval", "9999999999", 604800),
+            ("min interval", "999999999999999999999999999", 1800), ("interval", "soon", 1800), ("interval", "-5", 1800), ("interval", "0", 1800),
         })
         {
-            ManualClock clock = new();
-            ConcurrentQueue<string> events = new();
-            ConcurrentQueue<string> errors = new();
-            TaskCompletionSource stopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
-            RatioEngine engine = new(new Host(), clock, (name, _) =>
+            RatioEngine engine = new(new TestHost(), new ManualClock(), (_, _) =>
             {
-                events.Enqueue(name);
                 ValueDictionary response = Response();
                 response.SetStringValue(field, value);
                 return Task.FromResult(response);
             }, automaticTicks: false);
-            engine.Alert += (level, message) => { if (level == EngineAlert.Error) errors.Enqueue(message); };
-            engine.Stopped += _ => stopped.TrySetResult();
             try
             {
                 engine.Start(Configuration());
-                await stopped.Task.WaitAsync(TimeSpan.FromSeconds(5));
-                await engine.StopAsync();
-                clock.Advance(999999);
+                await WaitStats(engine, stats => !stats.IsAnnouncing && stats.Seeders == 4);
+                Require(engine.IsRunning && engine.GetStats().IntervalRemaining == expected,
+                    $"{field} = {value} must leave the session running with {expected} seconds, not {engine.GetStats().IntervalRemaining}.");
+            }
+            finally { await engine.StopAsync(); }
+        }
+    }
+
+    private static async Task RetryBackoffAsync()
+    {
+        ManualClock clock = new();
+        int attempts = 0;
+        bool fail = true;
+        RatioEngine engine = new(new TestHost(), clock, (_, _) =>
+        {
+            Interlocked.Increment(ref attempts);
+            return Volatile.Read(ref fail) ? throw new IOException("fixture tracker offline") : Task.FromResult(Response());
+        }, automaticTicks: false);
+        try
+        {
+            engine.Start(Configuration());
+            int count = 1;
+            foreach (int delay in new[] { 60, 120, 240, 480, 960, 1800, 1800 })
+            {
+                await WaitStats(engine, stats => !stats.IsAnnouncing && Volatile.Read(ref attempts) == count);
+                Require(engine.GetStats().IntervalRemaining == delay, $"Failure {count} must be retried after {delay} s, not {engine.GetStats().IntervalRemaining} s.");
+                clock.Advance(delay);
+                count++;
+                if (count == 8) Volatile.Write(ref fail, false);
                 engine.Tick();
-                Require(errors.Any(message => message.Contains("supported integer-second range", StringComparison.Ordinal)), "An unsupported delay must expose a clear scheduling error.");
-                Require(!engine.IsRunning && events.ToArray().SequenceEqual(new[] { "started", "stopped" }), "Unsupported delays may send a final stopped event but never an early automatic retry.");
+            }
+            await WaitStats(engine, stats => !stats.IsAnnouncing && stats.Seeders == 4);
+            Volatile.Write(ref fail, true);
+            Require(!await engine.ManualUpdateAsync() && engine.GetStats().IntervalRemaining == 60, "An accepted announce starts the retry delays over.");
+        }
+        finally { await engine.StopAsync(); }
+    }
+
+    private static async Task SleepAsync()
+    {
+        // Windows: the session clock keeps running while the computer sleeps.
+        ManualClock clock = new();
+        ConcurrentQueue<string> events = new();
+        Task<ValueDictionary> Respond(string name, CancellationToken token)
+        {
+            events.Enqueue(name);
+            return Task.FromResult(Response(minimum: 600));
+        }
+        RatioEngine engine = new(new TestHost(), clock, Respond, automaticTicks: false);
+        try
+        {
+            engine.Start(Configuration());
+            await WaitStats(engine, stats => !stats.IsAnnouncing && stats.Seeders == 4);
+            clock.Advance(8 * 3600);
+            engine.Tick();
+            await WaitStats(engine, stats => !stats.IsAnnouncing && events.Count == 2);
+            Require(engine.GetStats().Uploaded <= 6000, "Hours of sleep must not be announced as upload: " + engine.GetStats().Uploaded);
+        }
+        finally { await engine.StopAsync(); }
+
+        // Linux and macOS: it stops, so the wall clock tells that the announce is overdue.
+        clock = new();
+        events = new();
+        engine = new(new TestHost(), clock, Respond, automaticTicks: false);
+        try
+        {
+            engine.Start(Configuration());
+            await WaitStats(engine, stats => !stats.IsAnnouncing && stats.Seeders == 4);
+            clock.Advance(100);
+            clock.Sleep(8 * 3600);
+            engine.Tick();
+            Require(events.Count == 1 && engine.GetStats().IntervalRemaining == 500, "After a sleep the announce is due as soon as the tracker's minimum allows.");
+            clock.Advance(500);
+            engine.Tick();
+            await WaitStats(engine, stats => !stats.IsAnnouncing && events.Count == 2);
+            Require(engine.GetStats().IntervalRemaining == 1800, "The normal rhythm resumes afterwards.");
+            clock.Sleep(-3600);
+            engine.Tick();
+            Require(engine.GetStats().IntervalRemaining == 1800, "Setting the clock back changes nothing.");
+        }
+        finally { await engine.StopAsync(); }
+    }
+
+    private static async Task OnlyLeecherAsync()
+    {
+        byte[] Peers(params int[] ports) => ports.SelectMany(port => new byte[] { 203, 0, 113, 9, (byte)(port >> 8), (byte)port }).ToArray();
+        foreach ((string name, double finished, int leechers, byte[] peers, bool paused) in new[]
+        {
+            ("the tracker counts this download", 0d, 1, Peers(6000, 6001, 6002, 6003), true),
+            ("the tracker returns this session too", 0d, 1, Peers(6000, 6001, 6002, 6003, 43210), true),
+            ("the tracker does not count this download", 0d, 1, Peers(6000, 6001, 6002, 6003, 6004), false),
+            ("another leecher", 0d, 2, Peers(6000), false),
+            ("a seeding session is no leecher", 100d, 1, Peers(), false),
+            ("an empty swarm", 100d, 0, Peers(), true),
+        })
+        {
+            RatioEngine engine = new(new TestHost { DownloadRateBytes = 1 }, new ManualClock(), (_, _) =>
+            {
+                ValueDictionary response = Response(leechers: leechers);
+                response["peers"] = new ValueString(peers);
+                return Task.FromResult(response);
+            }, automaticTicks: false);
+            try
+            {
+                engine.Start(Configuration(finished: finished));
+                await WaitStats(engine, stats => !stats.IsAnnouncing && stats.Seeders == 4);
+                Require(engine.GetStats().UploadPausedNoLeechers == paused, $"{name}: the upload must {(paused ? "pause" : "continue")}.");
+                Require(engine.GetStats().Leechers == leechers, "The tracker's own count stays displayed.");
+            }
+            finally { await engine.StopAsync(); }
+        }
+    }
+
+    private static async Task RejectionTextAsync()
+    {
+        foreach ((byte[] raw, string expected) in new[]
+        {
+            (Encoding.UTF8.GetBytes("Неверный ключ\r\n"), "Неверный ключ"), (Encoding.Latin1.GetBytes("Clé refusée"), "Clé refusée"),
+        })
+        {
+            TaskCompletionSource<StopNotice> stopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            RatioEngine engine = new(new TestHost(), new ManualClock(), (_, _) =>
+            {
+                ValueDictionary response = new();
+                response["failure reason"] = new ValueString(raw);
+                return Task.FromResult(response);
+            }, automaticTicks: false);
+            engine.Stopped += notice => stopped.TrySetResult(notice);
+            try
+            {
+                engine.Start(Configuration());
+                string reason = (await stopped.Task.WaitAsync(TimeSpan.FromSeconds(5))).Reason;
+                Require(reason.EndsWith(expected, StringComparison.Ordinal), "Tracker refusals must stay readable: " + reason);
             }
             finally { await engine.StopAsync(); }
         }
@@ -255,7 +381,7 @@ internal static class EngineLifecycleSelfTest
         ConcurrentQueue<string> events = new();
         TaskCompletionSource stopping = new(TaskCreationOptions.RunContinuationsAsynchronously);
         TaskCompletionSource acceptStop = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        Host host = new() { DownloadRateBytes = 10, StopWhen = "When downloaded >", StopValue = "0" };
+        TestHost host = new() { DownloadRateBytes = 10, StopCondition = new(StopCondition.DownloadAbove, 0) };
         RatioEngine engine = new(host, clock, async (name, ct) =>
         {
             events.Enqueue(name);
@@ -292,7 +418,7 @@ internal static class EngineLifecycleSelfTest
         ManualClock clock = new();
         ConcurrentQueue<string> events = new();
         int completed = 0;
-        RatioEngine engine = new(new Host { DownloadRateBytes = 100 }, clock, (name, _) =>
+        RatioEngine engine = new(new TestHost { DownloadRateBytes = 100 }, clock, (name, _) =>
         {
             events.Enqueue(name);
             if (name == "completed" && Interlocked.Increment(ref completed) == 1) throw new IOException("fixture completion timeout");
@@ -322,7 +448,7 @@ internal static class EngineLifecycleSelfTest
         {
             ManualClock clock = new();
             ConcurrentQueue<string> events = new();
-            Host host = new() { DownloadRateBytes = 100, StopWhen = "When downloaded >", StopValue = "0" };
+            TestHost host = new() { DownloadRateBytes = 100, StopCondition = new(StopCondition.DownloadAbove, 0) };
             RatioEngine engine = new(host, clock, (name, _) =>
             {
                 events.Enqueue(name);
@@ -348,7 +474,7 @@ internal static class EngineLifecycleSelfTest
     private static async Task RejectAsync()
     {
         ConcurrentQueue<string> events = new();
-        RatioEngine engine = new(new Host(), new ManualClock(), (name, _) =>
+        RatioEngine engine = new(new TestHost(), new ManualClock(), (name, _) =>
         {
             events.Enqueue(name);
             ValueDictionary response = new();
@@ -375,7 +501,7 @@ internal static class EngineLifecycleSelfTest
         TaskCompletionSource entered = new(TaskCreationOptions.RunContinuationsAsynchronously);
         TaskCompletionSource cancelled = new(TaskCreationOptions.RunContinuationsAsynchronously);
         int concurrent = 0, maximum = 0;
-        RatioEngine engine = new(new Host(), clock, async (name, ct) =>
+        RatioEngine engine = new(new TestHost(), clock, async (name, ct) =>
         {
             events.Enqueue(name);
             int count = Interlocked.Increment(ref concurrent);
@@ -414,7 +540,7 @@ internal static class EngineLifecycleSelfTest
     private static async Task IndependentSessionsAsync()
     {
         ManualClock clock = new();
-        Host firstHost = new(), secondHost = new() { UploadRateBytes = 300 };
+        TestHost firstHost = new(), secondHost = new() { UploadRateBytes = 300 };
         RatioEngine first = new(firstHost, clock, (_, _) => Task.FromResult(Response(leechers: 0)), automaticTicks: false);
         RatioEngine second = new(secondHost, clock, (_, _) => Task.FromResult(Response()), automaticTicks: false);
         try
@@ -448,7 +574,7 @@ internal static class EngineLifecycleSelfTest
             SessionConfig config = Configuration(generatedKey: generated);
             config.Client.KeyRefreshInterval = TimeSpan.FromMinutes(10);
             int changes = 0;
-            RatioEngine engine = new(new Host(), clock, (_, _) => Task.FromResult(Response()), automaticTicks: false);
+            RatioEngine engine = new(new TestHost(), clock, (_, _) => Task.FromResult(Response()), automaticTicks: false);
             engine.KeyChanged += _ => Interlocked.Increment(ref changes);
             try
             {
@@ -478,7 +604,7 @@ internal static class EngineLifecycleSelfTest
         {
             ManualClock clock = new();
             ConcurrentQueue<string> events = new();
-            Host host = new() { StopWhen = "When leechers / seeders <", StopValue = "0.5" };
+            TestHost host = new() { StopCondition = new(StopCondition.SwarmRatioBelow, 0.5) };
             RatioEngine engine = new(host, clock, (name, _) =>
             {
                 events.Enqueue(name);
@@ -504,21 +630,21 @@ internal static class EngineLifecycleSelfTest
     {
         int port = FreePort();
         PeerListenerHub hub = new();
-        Host firstHost = new() { UseTcpListener = true };
+        TestHost firstHost = new() { UseTcpListener = true };
         RatioEngine first = new(firstHost, new ManualClock(), (_, _) => Task.FromResult(Response()), automaticTicks: false, listenerHub: hub);
-        RatioEngine second = new(new Host { UseTcpListener = true }, new ManualClock(), (_, _) => Task.FromResult(Response()), automaticTicks: false, listenerHub: hub);
+        RatioEngine second = new(new TestHost { UseTcpListener = true }, new ManualClock(), (_, _) => Task.FromResult(Response()), automaticTicks: false, listenerHub: hub);
         RatioEngine twin;
         SessionConfig firstConfig = Configuration(port: port);
         SessionConfig secondConfig = Configuration(port: port, hash: Enumerable.Repeat((byte)2, 20).ToArray(), peerId: "-qB5100-testsecond02");
         SessionConfig secondPeer = secondConfig;
         SessionConfig twinConfig = Configuration(port: port, peerId: "-qB5100-testtwin0003");
-        Host twinHost = new() { UseTcpListener = true };
+        TestHost twinHost = new() { UseTcpListener = true };
         twin = new(twinHost, new ManualClock(), (_, _) => Task.FromResult(Response()), automaticTicks: false, listenerHub: hub);
         bool duplicateReported = false, firstListening = false;
         TaskCompletionSource twinListening = new(TaskCreationOptions.RunContinuationsAsynchronously);
         string listening = "Listening for peers on port " + port;
         first.Log += message => { if (message.StartsWith(listening, StringComparison.Ordinal)) firstListening = true; };
-        twin.Alert += (_, message) => { if (message.StartsWith("Another tab already answers peers", StringComparison.Ordinal)) duplicateReported = true; };
+        twin.Stats += stats => { if (stats.AlertMessage.StartsWith("Another tab already answers peers", StringComparison.Ordinal)) duplicateReported = true; };
         twin.Log += message => { if (message.StartsWith(listening, StringComparison.Ordinal)) twinListening.TrySetResult(); };
         try
         {
@@ -566,8 +692,8 @@ internal static class EngineLifecycleSelfTest
             occupied.Server.ExclusiveAddressUse = exclusive;
             occupied.Start();
             bool collisionReported = false;
-            RatioEngine blocked = new(new Host { UseTcpListener = true }, new ManualClock(), (_, _) => Task.FromResult(Response()), automaticTicks: false, listenerHub: new PeerListenerHub());
-            blocked.Alert += (_, message) => { if (message.StartsWith("TCP listener unavailable", StringComparison.Ordinal)) collisionReported = true; };
+            RatioEngine blocked = new(new TestHost { UseTcpListener = true }, new ManualClock(), (_, _) => Task.FromResult(Response()), automaticTicks: false, listenerHub: new PeerListenerHub());
+            blocked.Stats += stats => { if (stats.AlertMessage.StartsWith("TCP listener unavailable", StringComparison.Ordinal)) collisionReported = true; };
             try
             {
                 blocked.Start(Configuration(port: occupiedPort));
@@ -595,7 +721,7 @@ internal static class EngineLifecycleSelfTest
             ConcurrentQueue<string> events = new();
             int refused = 0;
             TaskCompletionSource<StopNotice> notice = new(TaskCreationOptions.RunContinuationsAsynchronously);
-            Host host = new() { DownloadRateBytes = 100 };
+            TestHost host = new() { DownloadRateBytes = 100 };
             RatioEngine engine = new(host, clock, (name, _) =>
             {
                 events.Enqueue(name);
@@ -636,12 +762,48 @@ internal static class EngineLifecycleSelfTest
         }
     }
 
+    private static async Task RefusalAfterFailureAsync()
+    {
+        ManualClock clock = new();
+        int completed = 0;
+        RatioEngine engine = new(new TestHost { DownloadRateBytes = 100 }, clock, (name, _) => name != "completed" ? Task.FromResult(Response(leechers: 5))
+            : Interlocked.Increment(ref completed) == 1 ? throw new IOException("network is down") : throw new TrackerRejectedException("too early"), automaticTicks: false);
+        try
+        {
+            engine.Start(Configuration(total: 100, finished: 0));
+            await WaitStats(engine, stats => !stats.IsAnnouncing && stats.Seeders == 4);
+            clock.Advance(1);
+            engine.Tick();
+            await WaitStats(engine, stats => !stats.IsAnnouncing && stats.AlertMessage.Contains("network is down", StringComparison.Ordinal));
+            clock.Advance(60);
+            engine.Tick();
+            await WaitStats(engine, stats => !stats.IsAnnouncing && Volatile.Read(ref completed) == 2);
+            EngineStats refused = engine.GetStats();
+            Require(refused.AlertLevel == AlertLevel.Warning && refused.AlertMessage.Contains("too early", StringComparison.Ordinal),
+                "A tracker that answers is no longer unreachable: " + refused.AlertMessage);
+        }
+        finally { await engine.StopAsync(); }
+    }
+
+    private static async Task ErrorPageAsync()
+    {
+        await using TrackerFixture tracker = new(_ => "<html>Service Unavailable</html>"u8.ToArray(), status: "503 Service Unavailable");
+        RatioEngine engine = new(new TestHost(), new ManualClock(), automaticTicks: false);
+        try
+        {
+            engine.Start(Configuration(tracker: $"http://127.0.0.1:{tracker.Port}/announce"));
+            await WaitStats(engine, stats => !stats.IsAnnouncing && stats.AlertLevel == AlertLevel.Error);
+            Require(engine.GetStats().AlertMessage == RatioMaster.Localization.Strings.TrackerHttpStatus(503), "The status says more than the page: " + engine.GetStats().AlertMessage);
+        }
+        finally { await engine.StopAsync(); }
+    }
+
     private static async Task ManualStopCompletionAsync()
     {
         ManualClock clock = new();
         ConcurrentQueue<string> events = new();
         int completedAttempts = 0;
-        RatioEngine engine = new(new Host { DownloadRateBytes = 100 }, clock, (name, _) =>
+        RatioEngine engine = new(new TestHost { DownloadRateBytes = 100 }, clock, (name, _) =>
         {
             events.Enqueue(name);
             if (name == "completed" && Interlocked.Increment(ref completedAttempts) == 1) throw new IOException("fixture timeout");
@@ -664,74 +826,51 @@ internal static class EngineLifecycleSelfTest
 
     private static async Task SessionCountersAsync()
     {
-        using TcpListener tracker = new(IPAddress.Loopback, 0);
-        tracker.Start();
-        int port = ((IPEndPoint)tracker.LocalEndpoint).Port;
-        ConcurrentQueue<string> requests = new();
-        using CancellationTokenSource done = new();
-        Task server = Task.Run(async () =>
-        {
-            try
-            {
-                while (!done.IsCancellationRequested)
-                {
-                    using TcpClient peer = await tracker.AcceptTcpClientAsync(done.Token);
-                    using NetworkStream stream = peer.GetStream();
-                    using StreamReader reader = new(stream, Encoding.Latin1, leaveOpen: true);
-                    string line = await reader.ReadLineAsync(done.Token) ?? string.Empty;
-                    while (await reader.ReadLineAsync(done.Token) is { Length: > 0 }) { }
-                    requests.Enqueue(line);
-                    byte[] body = Response().Encode();
-                    await stream.WriteAsync(Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Length: {body.Length}\r\n\r\n"), done.Token);
-                    await stream.WriteAsync(body, done.Token);
-                }
-            }
-            catch (OperationCanceledException) when (done.IsCancellationRequested) { }
-            catch (SocketException) when (done.IsCancellationRequested) { }
-        });
+        await using TrackerFixture tracker = new(_ => Response(leechers: 2).Encode());
         ManualClock clock = new();
-        RatioEngine engine = new(new Host { UploadRateBytes = 10, DownloadRateBytes = 20 }, clock, automaticTicks: false);
+        RatioEngine engine = new(new TestHost { UploadRateBytes = 10, DownloadRateBytes = 20 }, clock, automaticTicks: false);
         try
         {
             engine.Start(new SessionConfig
             {
-                Client = ClientCatalog.Create("qBittorrent", "5.2.4"), Proxy = new(), Tracker = $"http://127.0.0.1:{port}/announce",
-                HashHex = new string('0', 40), InfoHash = new byte[20], TotalLength = 10000, FinishedPercent = 0, InitialHave = 5000,
+                Client = ClientCatalog.Create("qBittorrent", "5.2.4"), Proxy = new(), Tracker = $"http://127.0.0.1:{tracker.Port}/announce",
+                InfoHash = new byte[20], TotalLength = 10000, FinishedPercent = 0, InitialHave = 5000,
                 Interval = 1800, Port = "6881", Key = "ABC12345", PeerID = "-qB5240-sessioncount", NumWant = "20",
                 ResumeUploaded = 7000, ResumeDownloaded = 3000,
             });
             await WaitStats(engine, stats => !stats.IsAnnouncing && stats.Seeders == 4);
-            string started = requests.First();
+            string started = tracker.Requests.First();
             Require(started.Contains("&uploaded=0&downloaded=0&left=5000&", StringComparison.Ordinal),
                 "The started announce of a resumed torrent reports nothing transferred yet and the exact bytes left: " + started);
             clock.Advance(10);
             engine.Tick();
             Require(await engine.ManualUpdateAsync(), "The regular update must be accepted.");
-            string update = requests.Last(line => !line.Contains("event=", StringComparison.Ordinal));
+            string update = tracker.Requests.Last(line => !line.Contains("event=", StringComparison.Ordinal));
             Require(update.Contains("&uploaded=100&downloaded=200&left=4800&", StringComparison.Ordinal),
                 "Regular updates report this session's growth only: " + update);
             EngineStats stats = engine.GetStats();
             Require(stats.Uploaded == 7100 && stats.Downloaded == 3200 && stats.Have == 5200,
                 "Displayed totals keep the earlier sessions while announces stay session-relative.");
         }
-        finally
-        {
-            await engine.StopAsync();
-            done.Cancel();
-            tracker.Stop();
-            await server;
-        }
+        finally { await engine.StopAsync(); }
     }
 
     private static Task AddressParametersAsync()
     {
         System.Collections.Generic.IReadOnlyList<IPAddress> addresses = [IPAddress.Parse("203.0.113.9"), IPAddress.Parse("2001:db8::1")];
-        string transmission = RatioEngine.BuildAnnounceUrl(ClientCatalog.Create("Transmission", "4.1.3"), "http://t.invalid/announce", new byte[20],
-            "-TR4130-abcdefghij0z", "51413", string.Empty, 0, 0, 0, "0A1B2C3D", "80", string.Empty, addresses);
+        string Announce(string family, string version, string peerId) => TrackerUrl.Announce("http://t.invalid/announce", ClientCatalog.Create(family, version),
+            new AnnounceParameters { InfoHash = new byte[20], PeerId = peerId, Port = "51413", Key = "0A1B2C3D", NumWant = "80", Addresses = addresses });
+        string transmission = Announce("Transmission", "4.1.3", "-TR4130-abcdefghij0z");
         Require(transmission.EndsWith("&ipv4=203.0.113.9&ipv6=2001%3ADB8%3A%3A1", StringComparison.OrdinalIgnoreCase)
             && transmission.Contains("%3A", StringComparison.Ordinal), "Transmission escapes the addresses in upper-case hex: " + transmission);
-        string libtorrent = RatioEngine.BuildAnnounceUrl(ClientCatalog.Create("qBittorrent", "5.2.4"), "http://t.invalid/announce", new byte[20],
-            "-qB5240-abcdefghijkl", "6881", string.Empty, 0, 0, 0, "0A1B2C3D", "200", string.Empty, addresses);
+
+        // Only the last part of the path names the announce page, whatever the host is called.
+        ClientProfile profile = ClientCatalog.Create("qBittorrent", "5.2.4");
+        Require(TrackerUrl.Scrape("http://announce.invalid", profile, new byte[20]) is null
+            && TrackerUrl.Scrape("http://announce.invalid/tracker?x=/announce", profile, new byte[20]) is null
+            && TrackerUrl.Scrape("http://t.invalid/Announce.php?key=a/b#x", profile, new byte[20])?.StartsWith("http://t.invalid/scrape.php?key=a/b&info_hash=%00", StringComparison.Ordinal) == true,
+            "The scrape page replaces the announce page only.");
+        string libtorrent = Announce("qBittorrent", "5.2.4", "-qB5240-abcdefghijkl");
         Require(libtorrent.EndsWith("&ipv4=203.0.113.9&ipv6=2001%3adb8%3a%3a1", StringComparison.Ordinal), "libtorrent escapes in lower-case hex: " + libtorrent);
         Require(NetInfo.IsGlobal(IPAddress.Parse("8.8.8.8")) && !NetInfo.IsGlobal(IPAddress.Parse("192.168.1.2")) && !NetInfo.IsGlobal(IPAddress.Parse("100.64.0.1"))
             && NetInfo.IsGlobal(IPAddress.Parse("2a01:e0a::1")) && !NetInfo.IsGlobal(IPAddress.Parse("fd00::1")) && !NetInfo.IsGlobal(IPAddress.Parse("fe80::1")),
@@ -746,7 +885,7 @@ internal static class EngineLifecycleSelfTest
             ("qBittorrent", "5.2.4", 300, 30), ("Deluge", "2.2.0", 300, 30), ("Transmission", "4.1.3", 120, 120), ("uTorrent", "3.6.0", 120, 0),
         })
         {
-            RatioEngine engine = new(new Host(), new ManualClock(), (_, _) => Task.FromResult(Response(interval: 120, minimum: null)), automaticTicks: false);
+            RatioEngine engine = new(new TestHost(), new ManualClock(), (_, _) => Task.FromResult(Response(interval: 120, minimum: null)), automaticTicks: false);
             try
             {
                 engine.Start(Configuration(client: ClientCatalog.Create(family, version)));
@@ -762,7 +901,7 @@ internal static class EngineLifecycleSelfTest
     private static async Task StoppedNeedsStartedAsync()
     {
         ConcurrentQueue<string> events = new();
-        RatioEngine engine = new(new Host(), new ManualClock(), (name, _) =>
+        RatioEngine engine = new(new TestHost(), new ManualClock(), (name, _) =>
         {
             events.Enqueue(name);
             throw new IOException("fixture tracker offline");
@@ -779,8 +918,8 @@ internal static class EngineLifecycleSelfTest
 
     private static async Task KeepAliveTrackerAsync()
     {
-        await using TrackerFixture tracker = new(_ => Response(), keepAlive: true);
-        RatioEngine engine = new(new Host(), new ManualClock(), automaticTicks: false);
+        await using TrackerFixture tracker = new(_ => Response().Encode(), keepAlive: true);
+        RatioEngine engine = new(new TestHost(), new ManualClock(), automaticTicks: false);
         try
         {
             engine.Start(Configuration(tracker: $"http://127.0.0.1:{tracker.Port}/announce", client: ClientCatalog.Create("Transmission", "4.1.3")));
@@ -796,12 +935,12 @@ internal static class EngineLifecycleSelfTest
     {
         await using TrackerFixture tracker = new(line =>
         {
-            if (!line.Contains("/scrape?", StringComparison.Ordinal)) return Response(seeders: null, leechers: null);
+            if (!line.Contains("/scrape?", StringComparison.Ordinal)) return Response(seeders: null, leechers: null).Encode();
             ValueDictionary refusal = new();
             refusal.SetStringValue("failure reason", "scrape disabled");
-            return refusal;
+            return refusal.Encode();
         });
-        RatioEngine engine = new(new Host { RequestScrape = true }, new ManualClock(), automaticTicks: false);
+        RatioEngine engine = new(new TestHost { RequestScrape = true }, new ManualClock(), automaticTicks: false);
         try
         {
             engine.Start(Configuration(tracker: $"http://127.0.0.1:{tracker.Port}/announce"));
@@ -810,76 +949,6 @@ internal static class EngineLifecycleSelfTest
             Require(await engine.ManualUpdateAsync() && tracker.Requests.Count == 3, "A refused scrape is not requested again.");
         }
         finally { await engine.StopAsync(); }
-    }
-
-    /// <summary>A loopback HTTP tracker answering every request line; with keep-alive it never closes first.</summary>
-    private sealed class TrackerFixture : IAsyncDisposable
-    {
-        private readonly TcpListener listener = new(IPAddress.Loopback, 0);
-        private readonly CancellationTokenSource done = new();
-        private readonly Func<string, ValueDictionary> respond;
-        private readonly bool keepAlive;
-        private readonly Task server;
-
-        internal TrackerFixture(Func<string, ValueDictionary> respond, bool keepAlive = false)
-        {
-            this.respond = respond;
-            this.keepAlive = keepAlive;
-            listener.Start();
-            Port = ((IPEndPoint)listener.LocalEndpoint).Port;
-            server = Task.Run(AcceptAsync);
-        }
-
-        internal int Port { get; }
-
-        /// <summary>Each request line followed by its header lines.</summary>
-        internal ConcurrentQueue<string> Requests { get; } = new();
-
-        private async Task AcceptAsync()
-        {
-            List<Task> connections = [];
-            try
-            {
-                while (true) connections.Add(ServeAsync(await listener.AcceptTcpClientAsync(done.Token)));
-            }
-            catch (OperationCanceledException) when (done.IsCancellationRequested) { }
-            catch (SocketException) when (done.IsCancellationRequested) { }
-            await Task.WhenAll(connections);
-        }
-
-        private async Task ServeAsync(TcpClient peer)
-        {
-            using (peer)
-            {
-                try
-                {
-                    NetworkStream stream = peer.GetStream();
-                    using StreamReader reader = new(stream, Encoding.Latin1, leaveOpen: true);
-                    do
-                    {
-                        if (await reader.ReadLineAsync(done.Token) is not { } line) return;
-                        StringBuilder request = new(line);
-                        while (await reader.ReadLineAsync(done.Token) is { Length: > 0 } header) request.Append('\n').Append(header);
-                        Requests.Enqueue(request.ToString());
-                        byte[] body = respond(line).Encode();
-                        string connection = keepAlive ? string.Empty : "Connection: close\r\n";
-                        await stream.WriteAsync(Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Length: {body.Length}\r\n{connection}\r\n"), done.Token);
-                        await stream.WriteAsync(body, done.Token);
-                    }
-                    while (keepAlive);
-                }
-                catch (OperationCanceledException) when (done.IsCancellationRequested) { }
-                catch (IOException) { }
-            }
-        }
-
-        public async ValueTask DisposeAsync()
-        {
-            done.Cancel();
-            listener.Stop();
-            await server;
-            done.Dispose();
-        }
     }
 
     private static async Task<byte[]> Handshake(int port, byte[] hash)
@@ -906,112 +975,88 @@ internal static class EngineLifecycleSelfTest
 
     private static async Task TrackerMetadataAsync()
     {
-        using CancellationTokenSource done = new();
-        TcpListener tracker = new(IPAddress.Loopback, 0);
-        tracker.Start();
-        int port = ((IPEndPoint)tracker.LocalEndpoint).Port;
-        ConcurrentQueue<string> requests = new();
-        ConcurrentQueue<(EngineAlert Level, string Message)> firstAlerts = new();
+        ConcurrentQueue<(AlertLevel Level, string Message)> firstAlerts = new();
         ConcurrentQueue<string> brokenErrors = new();
         const string trackerId = "opaque&\0/\u00ff+?";
         const string warning = "Vérification conseillée";
         int firstAnnounces = 0;
-        Task server = Task.Run(async () =>
+        await using TrackerFixture tracker = new(line =>
         {
-            try
+            ValueDictionary response = Response();
+            if (line.StartsWith("GET /empty-rejection/", StringComparison.Ordinal))
             {
-                while (!done.IsCancellationRequested)
-                {
-                    using TcpClient peer = await tracker.AcceptTcpClientAsync(done.Token);
-                    using NetworkStream stream = peer.GetStream();
-                    using StreamReader reader = new(stream, Encoding.Latin1, leaveOpen: true);
-                    string line = await reader.ReadLineAsync(done.Token) ?? throw new IOException("Missing request line.");
-                    while (await reader.ReadLineAsync(done.Token) is { Length: > 0 }) { }
-                    requests.Enqueue(line);
-                    ValueDictionary response = Response();
-                    bool invalidEncoding = line.StartsWith("GET /broken/", StringComparison.Ordinal);
-                    if (line.StartsWith("GET /empty-rejection/", StringComparison.Ordinal))
-                    {
-                        response = new();
-                        response.SetStringValue("failure reason", string.Empty);
-                    }
-                    else if (line.Contains("/scrape.php?", StringComparison.Ordinal))
-                    {
-                        ValueDictionary files = new();
-                        files[Encoding.Latin1.GetString(new byte[20])] = Response();
-                        response = new();
-                        response["files"] = files;
-                    }
-                    else if (line.StartsWith("GET /one%2Fraw//", StringComparison.Ordinal))
-                    {
-                        int count = Interlocked.Increment(ref firstAnnounces);
-                        if (count == 1)
-                        {
-                            response = new();
-                            response.SetStringValue("interval", "60");
-                            response.SetStringValue("min_interval", "90");
-                            response.SetStringValue("tracker id", trackerId);
-                            response.SetStringValue("warning message", Encoding.Latin1.GetString(Encoding.UTF8.GetBytes(warning)));
-                        }
-                        else if (count == 3) response.SetStringValue("tracker id", new string('x', 1025));
-                    }
-                    byte[] body = response.Encode();
-                    string extra = invalidEncoding ? "Content-Encoding: unsupported-fixture\r\n" : string.Empty;
-                    byte[] headers = Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Length: {body.Length}\r\n{extra}Connection: close\r\n\r\n");
-                    await stream.WriteAsync(headers, done.Token);
-                    await stream.WriteAsync(body, done.Token);
-                }
+                response = new();
+                response.SetStringValue("failure reason", string.Empty);
             }
-            catch (OperationCanceledException) when (done.IsCancellationRequested) { }
-            catch (SocketException) when (done.IsCancellationRequested) { }
-        });
+            else if (line.Contains("/scrape.php?", StringComparison.Ordinal))
+            {
+                ValueDictionary files = new();
+                files[Encoding.Latin1.GetString(new byte[20])] = Response();
+                response = new();
+                response["files"] = files;
+            }
+            else if (line.StartsWith("GET /one%2Fraw//", StringComparison.Ordinal))
+            {
+                int count = Interlocked.Increment(ref firstAnnounces);
+                if (count == 1)
+                {
+                    response = new();
+                    response.SetStringValue("interval", "60");
+                    response.SetStringValue("min_interval", "90");
+                    response.SetStringValue("tracker id", trackerId);
+                    response.SetStringValue("warning message", Encoding.Latin1.GetString(Encoding.UTF8.GetBytes(warning)));
+                }
+                else if (count == 3) response.SetStringValue("tracker id", new string('x', 1025));
+            }
+            return response.Encode();
+        }, headers: line => line.StartsWith("GET /broken/", StringComparison.Ordinal) ? "Content-Encoding: unsupported-fixture\r\n" : string.Empty);
         ManualClock firstClock = new();
-        RatioEngine first = new(new Host { RequestScrape = true }, firstClock, automaticTicks: false);
-        RatioEngine second = new(new Host(), new ManualClock(), automaticTicks: false);
-        RatioEngine broken = new(new Host(), new ManualClock(), automaticTicks: false);
-        RatioEngine emptyRejection = new(new Host(), new ManualClock(), automaticTicks: false);
+        RatioEngine first = new(new TestHost { RequestScrape = true }, firstClock, automaticTicks: false);
+        RatioEngine second = new(new TestHost(), new ManualClock(), automaticTicks: false);
+        RatioEngine broken = new(new TestHost(), new ManualClock(), automaticTicks: false);
+        RatioEngine emptyRejection = new(new TestHost(), new ManualClock(), automaticTicks: false);
         TaskCompletionSource rejected = new(TaskCreationOptions.RunContinuationsAsynchronously);
         emptyRejection.Stopped += _ => rejected.TrySetResult();
-        first.Alert += (level, message) => firstAlerts.Enqueue((level, message));
-        broken.Alert += (level, message) => { if (level == EngineAlert.Error) brokenErrors.Enqueue(message); };
+        first.Stats += stats => firstAlerts.Enqueue((stats.AlertLevel, stats.AlertMessage));
+        broken.Stats += stats => { if (stats.AlertLevel == AlertLevel.Error) brokenErrors.Enqueue(stats.AlertMessage); };
         try
         {
-            first.Start(Configuration(tracker: $"http://127.0.0.1:{port}/one%2Fraw//announce.php?pass=x%2Fy&empty=#ignored?bad=1"));
+            first.Start(Configuration(tracker: $"http://127.0.0.1:{tracker.Port}/one%2Fraw//announce.php?pass=x%2Fy&empty=#ignored?bad=1"));
             await WaitStats(first, stats => !stats.IsAnnouncing && stats.Seeders == 4);
             Require(first.IsRunning && first.GetStats().IntervalRemaining == 300 && first.GetStats().ManualUpdateWait == 90,
                 "The min_interval alias must control manual updates, and libtorrent raises a 60-second interval to 300 seconds.");
-            Require(firstAlerts.Any(alert => alert.Level == EngineAlert.Warning && alert.Message == warning), "A UTF-8 tracker warning must reach the owning tab without stopping it.");
-            string[] initial = requests.ToArray();
+            Require(firstAlerts.Any(alert => alert.Level == AlertLevel.Warning && alert.Message == warning), "A UTF-8 tracker warning must reach the owning tab without stopping it.");
+            string[] initial = tracker.Requests.ToArray();
             Require(initial.Length == 2, "Missing announce counts must trigger only the normal scrape fallback.");
             Require(initial[0].StartsWith("GET /one%2Fraw//announce.php?pass=x%2Fy&empty=&info_hash=", StringComparison.Ordinal)
                 && initial[0].Contains("&event=started", StringComparison.Ordinal) && !initial[0].Contains('#'), "Announce parameters must precede the discarded fragment without normalizing the URL.");
             Require(initial[1].StartsWith("GET /one%2Fraw//scrape.php?pass=x%2Fy&empty=&info_hash=", StringComparison.Ordinal)
                 && !initial[1].Contains('#'), "Scrape must preserve the escaped path and original query without a fragment.");
 
-            second.Start(Configuration(tracker: $"http://127.0.0.1:{port}/two//announce.php?#discarded"));
+            second.Start(Configuration(tracker: $"http://127.0.0.1:{tracker.Port}/two//announce.php?#discarded"));
             await WaitStats(second, stats => !stats.IsAnnouncing && stats.Seeders == 4);
-            Require(!requests.Last().Contains("trackerid=", StringComparison.Ordinal), "A tracker ID must never cross engine boundaries.");
+            Require(!tracker.Requests.Last().Contains("trackerid=", StringComparison.Ordinal), "A tracker ID must never cross engine boundaries.");
             Require(!await first.ManualUpdateAsync(), "A manual update before the tracker's min_interval must be refused.");
             firstClock.Advance(90);
             Require(await first.ManualUpdateAsync(), "The first tab must accept its regular update.");
-            string update = requests.Last();
+            string update = tracker.Requests.Last();
             Require(update.Contains("&trackerid=opaque%26%00%2f%ff%2b%3f", StringComparison.Ordinal), "The tracker ID must preserve and encode all opaque bytes.");
-            Require(firstAlerts.Last().Level == EngineAlert.Ok, "The next accepted announce without a warning must clear it.");
+            Require(firstAlerts.Last().Level == AlertLevel.Ok, "The next accepted announce without a warning must clear it.");
 
             Require(await first.ManualUpdateAsync(), "An oversized optional tracker ID must not reject an otherwise valid announce.");
             Require(firstAlerts.Last().Message.Contains("Tracker ID ignored", StringComparison.Ordinal), "An oversized tracker ID must be bounded and reported.");
             await first.ManualUpdateAsync();
-            Require(!requests.Last().Contains("trackerid=", StringComparison.Ordinal), "An oversized replacement must not emit a truncated or stale tracker ID.");
+            Require(!tracker.Requests.Last().Contains("trackerid=", StringComparison.Ordinal), "An oversized replacement must not emit a truncated or stale tracker ID.");
 
-            broken.Start(Configuration(tracker: $"http://127.0.0.1:{port}/broken/announce"));
+            broken.Start(Configuration(tracker: $"http://127.0.0.1:{tracker.Port}/broken/announce"));
             await WaitStats(broken, stats => !stats.IsAnnouncing && !brokenErrors.IsEmpty);
             Require(brokenErrors.Any(message => message.Contains("Unsupported HTTP content encoding", StringComparison.Ordinal)), "Decode errors must retain their actionable protocol detail.");
 
-            emptyRejection.Start(Configuration(tracker: $"http://127.0.0.1:{port}/empty-rejection/announce"));
+            emptyRejection.Start(Configuration(tracker: $"http://127.0.0.1:{tracker.Port}/empty-rejection/announce"));
             await rejected.Task.WaitAsync(TimeSpan.FromSeconds(5));
             await emptyRejection.StopAsync();
             Require(!emptyRejection.IsRunning && !emptyRejection.FinishedSuccessfully, "An HTTP 200 failure reason with an empty value must reject the session.");
-            Require(requests.Count(line => line.StartsWith("GET /empty-rejection/", StringComparison.Ordinal)) == 1,
+            Require(tracker.Requests.Count(line => line.StartsWith("GET /empty-rejection/", StringComparison.Ordinal)) == 1,
                 "An empty rejection must not trigger a retry or stopped announce.");
         }
         finally
@@ -1020,9 +1065,6 @@ internal static class EngineLifecycleSelfTest
             await second.StopAsync();
             await broken.StopAsync();
             await emptyRejection.StopAsync();
-            done.Cancel();
-            tracker.Stop();
-            await server;
         }
     }
 
@@ -1031,7 +1073,6 @@ internal static class EngineLifecycleSelfTest
         Client = client ?? ClientCatalog.Create("qBittorrent", "5.1.0"),
         Proxy = new(),
         Tracker = tracker ?? "http://127.0.0.1:1/announce",
-        HashHex = new string('0', 40),
         InfoHash = hash ?? new byte[20],
         TotalLength = total,
         FinishedPercent = finished,
@@ -1076,22 +1117,12 @@ internal static class EngineLifecycleSelfTest
         private long timestamp;
         public override long TimestampFrequency => TimeSpan.TicksPerSecond;
         public override long GetTimestamp() => Interlocked.Read(ref timestamp);
-        public override DateTimeOffset GetUtcNow() => DateTimeOffset.UnixEpoch.AddTicks(GetTimestamp());
-        internal void Advance(int seconds) => Interlocked.Add(ref timestamp, seconds * TimeSpan.TicksPerSecond);
-    }
+        private long slept;
+        public override DateTimeOffset GetUtcNow() => DateTimeOffset.UnixEpoch.AddDays(1).AddTicks(GetTimestamp() + Interlocked.Read(ref slept));
 
-    private sealed class Host : IEngineHost
-    {
-        public bool UseTcpListener { get; set; }
-        public bool RequestScrape { get; init; }
-        public long UploadRateBytes { get; init; } = 100;
-        public long DownloadRateBytes { get; init; }
-        public bool RandomUploadEnabled => false;
-        public bool RandomDownloadEnabled => false;
-        public string StopWhen { get; init; } = "Never";
-        public string StopValue { get; init; } = string.Empty;
-        public StopConditionSettings StopCondition => new(SessionSettings.ParseStopCondition(StopWhen), StopValue);
-        public void ApplyAlert(EngineAlert level, string message) { }
+        /// <summary>Moves the wall clock alone, like a sleep on systems whose monotonic clock stops.</summary>
+        internal void Sleep(int seconds) => Interlocked.Add(ref slept, seconds * TimeSpan.TicksPerSecond);
+        internal void Advance(int seconds) => Interlocked.Add(ref timestamp, seconds * TimeSpan.TicksPerSecond);
     }
 }
 #endif

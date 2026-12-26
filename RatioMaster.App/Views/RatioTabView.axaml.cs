@@ -1,10 +1,5 @@
-using System;
-using System.Collections.Generic;
 using System.ComponentModel;
 using System.Globalization;
-using System.IO;
-using System.Linq;
-using System.Threading.Tasks;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
@@ -15,233 +10,237 @@ using Avalonia.Media;
 using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
+using RatioMaster.BitTorrent;
 using RatioMaster.Localization;
+using RatioMaster.Services;
 using RatioMaster.ViewModels;
 
 namespace RatioMaster.Views;
 
 public partial class RatioTabView : UserControl
 {
-    private TextBox? logBox;
+    // Below this width the two columns stack into one that scrolls: narrow desktop windows and phones.
+    private const double NarrowThreshold = 640;
+
+    // Below these widths a card has no room for its widest rows in some languages: first those of two lists or of the
+    // proxy, then any two fields, then a field and its option.
+    private const double CompactCard = 470, TightCard = 380, SlimCard = 320;
+
     private RatioTabViewModel? observedVm;
     private bool scrollPending;
+    private bool sizeTipWasOpen;
+    private bool isNarrow; // the XAML describes the wide layout
+    private (bool Compact, bool Tight, bool Slim) density; // and its roomy cards
 
     public RatioTabView()
     {
         InitializeComponent();
-
         AddHandler(DragDrop.DropEvent, OnDrop);
         AddHandler(DragDrop.DragOverEvent, OnDragOver);
         DragDrop.SetAllowDrop(this, true);
-
-        logBox = this.FindControl<TextBox>("LogBox");
-        if (logBox != null)
-        {
-            logBox.TextChanged += (_, _) => ScrollLogToEnd();
-        }
-
-        DataContextChanged += (_, _) => ObserveViewModel();
-        AttachedToVisualTree += (_, _) => ObserveViewModel();
+        LogBox.TextChanged += (_, _) => ScrollLogToEnd();
+        foreach (Control control in new Control[] { SizeLabel, SizeBox })
+            control.AddHandler(PointerPressedEvent, (_, _) => sizeTipWasOpen = ToolTip.GetIsOpen(control), RoutingStrategies.Tunnel);
+        DataContextChanged += (_, _) => Observe(Vm);
+        AttachedToVisualTree += (_, _) => Observe(Vm);
         DetachedFromVisualTree += (_, _) =>
         {
-            if (observedVm is not null)
-            {
-                observedVm.CancelManualUpdateCommand.Execute(null);
-                observedVm.PropertyChanged -= OnViewModelChanged;
-                observedVm = null;
-            }
+            observedVm?.CancelManualUpdateCommand.Execute(null);
+            Observe(null);
         };
-        AddHandler(KeyDownEvent, OnDialogKeyDown, RoutingStrategies.Tunnel);
     }
 
-    private void ObserveViewModel()
+    private RatioTabViewModel? Vm => DataContext as RatioTabViewModel;
+
+    private MainWindowViewModel? Window => this.FindAncestorOfType<MainView>()?.DataContext as MainWindowViewModel;
+
+    private void Observe(RatioTabViewModel? tab)
     {
-        if (observedVm is not null)
-        {
-            observedVm.PropertyChanged -= OnViewModelChanged;
-        }
-
-        observedVm = Vm;
-        if (observedVm is not null)
-        {
-            observedVm.PropertyChanged += OnViewModelChanged;
-        }
-
+        if (observedVm is not null) observedVm.PropertyChanged -= OnViewModelChanged;
+        observedVm = tab;
+        if (observedVm is null) return;
+        observedVm.PropertyChanged += OnViewModelChanged;
         UpdateSizeHint();
     }
 
     private void OnViewModelChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (e.PropertyName is nameof(RatioTabViewModel.TorrentSize) or nameof(RatioTabViewModel.SmallTorrentWarning))
+        switch (e.PropertyName)
         {
-            UpdateSizeHint();
-        }
-
-        if (e.PropertyName == nameof(RatioTabViewModel.ManualUpdatePending) && Vm?.ManualUpdatePending == true)
-        {
-            this.FindControl<Button>("CancelUpdateButton")?.Focus();
-        }
-        if (e.PropertyName == nameof(RatioTabViewModel.FollowLog) && Vm?.FollowLog == true) ScrollLogToEnd();
-    }
-
-    private void OnDialogKeyDown(object? sender, KeyEventArgs e)
-    {
-        if (e.Key == Key.Escape && Vm?.ManualUpdatePending == true)
-        {
-            Vm.CancelManualUpdateCommand.Execute(null);
-            e.Handled = true;
+            case nameof(RatioTabViewModel.TorrentSize) or nameof(RatioTabViewModel.SmallTorrentWarning):
+                UpdateSizeHint();
+                break;
+            case nameof(RatioTabViewModel.ManualUpdatePending) when Vm?.ManualUpdatePending == true:
+                CancelUpdateButton.Focus();
+                break;
+            case nameof(RatioTabViewModel.FollowLog):
+                ScrollLogToEnd();
+                break;
         }
     }
+
+    // ── Size ──
 
     internal bool DismissSizeTip()
     {
         bool dismissed = false;
-        foreach (string name in new[] { "SizeLabel", "SizeBox" })
+        foreach (Control control in new Control[] { SizeLabel, SizeBox })
         {
-            if (this.FindControl<Control>(name) is { } control && ToolTip.GetIsOpen(control))
-            {
-                ToolTip.SetIsOpen(control, false);
-                dismissed = true;
-            }
+            dismissed |= ToolTip.GetIsOpen(control);
+            ToolTip.SetIsOpen(control, false);
         }
         return dismissed;
     }
 
+    /// <summary>A touch opens the tip or closes it. A slow one opens it by itself before the finger is lifted: only its state before the touch counts.</summary>
     private void OnSizeTipTapped(object? sender, TappedEventArgs e)
     {
-        if (sender is Control control)
-        {
-            ToolTip.SetIsOpen(control, !ToolTip.GetIsOpen(control));
-        }
+        if (sender is Control control) ToolTip.SetIsOpen(control, !sizeTipWasOpen);
     }
 
     private void OnSizeBoxSizeChanged(object? sender, SizeChangedEventArgs e) => UpdateSizeHint();
 
+    /// <summary>The hint stands inside the size box, when both texts fit.</summary>
     private void UpdateSizeHint()
     {
-        TextBox? box = this.FindControl<TextBox>("SizeBox");
-        TextBlock? hint = this.FindControl<TextBlock>("SizeHint");
-        if (box is null || hint is null)
-        {
-            return;
-        }
-
-        double Width(string text, FontFamily family, double fontSize) => new FormattedText(
-            text, CultureInfo.InvariantCulture, FlowDirection.LeftToRight,
-            new Typeface(family), fontSize, Brushes.White).Width;
-
-        double needed = Width(Vm?.TorrentSize ?? string.Empty, box.FontFamily, box.FontSize)
-            + Width(hint.Text ?? string.Empty, hint.FontFamily, hint.FontSize)
-            + box.Padding.Left + box.Padding.Right + box.BorderThickness.Left + box.BorderThickness.Right + 22;
-        hint.IsVisible = Vm?.SmallTorrentWarning == true && box.Bounds.Width >= needed;
+        const double Gap = 22;
+        static double Width(string? text, FontFamily family, double fontSize) => new FormattedText(text ?? string.Empty,
+            CultureInfo.InvariantCulture, FlowDirection.LeftToRight, new Typeface(family), fontSize, Brushes.White).Width;
+        double needed = Width(Vm?.TorrentSize, SizeBox.FontFamily, SizeBox.FontSize) + Width(SizeHint.Text, SizeHint.FontFamily, SizeHint.FontSize)
+            + SizeBox.Padding.Left + SizeBox.Padding.Right + SizeBox.BorderThickness.Left + SizeBox.BorderThickness.Right + Gap;
+        SizeHint.IsVisible = Vm?.SmallTorrentWarning == true && SizeBox.Bounds.Width >= needed;
     }
 
-    /// <summary>Coalesce log scroll requests until layout has measured the text, then scroll the terminal viewport.</summary>
+    // ── Terminal ──
+
+    /// <summary>Several lines arriving together scroll once, after the layout has measured them.</summary>
     private void ScrollLogToEnd()
     {
-        if (logBox is null || scrollPending || Vm?.FollowLog == false)
-        {
-            return;
-        }
-
+        if (scrollPending || Vm?.FollowLog == false) return;
         scrollPending = true;
-        Dispatcher.UIThread.Post(
-            () =>
-            {
-                scrollPending = false;
-                if (logBox is null || !this.IsAttachedToVisualTree() || Vm?.FollowLog == false)
-                {
-                    return;
-                }
-                ScrollViewer? sv = logBox?.GetVisualDescendants().OfType<ScrollViewer>().FirstOrDefault();
-                if (sv is not null)
-                {
-                    // Preserve the horizontal offset (the log is NoWrap and scrolls sideways too).
-                    sv.Offset = new Vector(sv.Offset.X, Math.Max(0, sv.Extent.Height - sv.Viewport.Height));
-                }
-            },
-            DispatcherPriority.Background);
+        Dispatcher.UIThread.Post(() =>
+        {
+            scrollPending = false;
+            if (Vm?.FollowLog == false || LogBox.GetVisualDescendants().OfType<ScrollViewer>().FirstOrDefault() is not { } viewport) return;
+
+            // The horizontal position stays: long lines do not wrap.
+            viewport.Offset = viewport.Offset.WithY(Math.Max(0, viewport.Extent.Height - viewport.Viewport.Height));
+        }, DispatcherPriority.Background);
     }
 
-    private RatioTabViewModel? Vm => DataContext as RatioTabViewModel;
+    // ── Layout ──
 
-    // Responsive reflow: below this width the two columns stack into one scrollable column
-    // (narrow desktop windows and phone-sized screens).
-    private const double NarrowThreshold = 640;
-    private bool isNarrow; // false = wide (matches the XAML default: panels start in WideRoot)
-
-    // User clicked/focused the Stop combo or its value box → advance the pulse hint to START.
+    // The user reached the stop rule or its value: the pulse hint moves on to Start.
     private void OnStopInteraction(object? sender, RoutedEventArgs e) => Vm?.NotifyStopInteraction();
 
     private void OnRootSizeChanged(object? sender, SizeChangedEventArgs e)
     {
         ApplyResponsive(e.NewSize.Width);
-        if (isNarrow && this.FindControl<Border>("LogBorder") is { } terminal)
-        {
-            // The portrait viewport determines terminal height independently of the log contents.
-            terminal.Height = Math.Clamp(e.NewSize.Height * 0.25 - 40, 118, 272);
-        }
+
+        // In one column the window decides the height of the terminal, whatever the log contains.
+        if (isNarrow) LogBorder.Height = Math.Clamp(e.NewSize.Height * 0.25 - 40, 118, 272);
     }
 
     private void ApplyResponsive(double width)
     {
-        bool narrow = width > 0 && width < NarrowThreshold;
-        if (isNarrow == narrow)
-        {
-            return;
-        }
-
-        WideColumnsPanel? wide = this.FindControl<WideColumnsPanel>("WideRoot");
-        ScrollViewer? wideScroll = this.FindControl<ScrollViewer>("WideScroll");
-        ScrollViewer? narrowRoot = this.FindControl<ScrollViewer>("NarrowRoot");
-        StackPanel? stack = this.FindControl<StackPanel>("NarrowStack");
-        Grid? left = this.FindControl<Grid>("LeftPanel");
-        Grid? right = this.FindControl<Grid>("RightPanel");
-        Grid? bar = this.FindControl<Grid>("ActionBar");
-        Border? activity = this.FindControl<Border>("ActivityCard");
-        Grid? activityGrid = this.FindControl<Grid>("ActivityGrid");
-        Border? terminal = this.FindControl<Border>("LogBorder");
-        if (wide is null || wideScroll is null || narrowRoot is null || stack is null || left is null || right is null || bar is null
-            || activity is null || activityGrid is null || terminal is null)
-        {
-            return;
-        }
-
+        bool narrow = width is > 0 and < NarrowThreshold;
+        double card = narrow ? width : width / 2;
+        if (width > 0) ApplyDensity(compact: card < CompactCard, tight: card < TightCard, slim: card < SlimCard);
+        if (isNarrow == narrow) return;
         isNarrow = narrow;
+        VerticalAlignment stretch = narrow ? VerticalAlignment.Top : VerticalAlignment.Stretch;
+        RightPanel.VerticalAlignment = ActivityCard.VerticalAlignment = stretch;
+        RightPanel.RowDefinitions = new RowDefinitions(narrow ? "Auto,Auto,Auto" : "Auto,Auto,*,Auto");
+        ActivityGrid.RowDefinitions = new RowDefinitions(narrow ? "Auto,70,Auto,27" : "Auto,70,*,27");
         if (narrow)
         {
-            wide.Children.Remove(left);
-            wide.Children.Remove(right);
-            right.Children.Remove(bar);
-            right.RowDefinitions = new RowDefinitions("Auto,Auto,Auto");
-            right.VerticalAlignment = VerticalAlignment.Top;
-            activity.VerticalAlignment = VerticalAlignment.Top;
-            activityGrid.RowDefinitions = new RowDefinitions("Auto,70,Auto,27");
-            ReflowActionBar(true);
-            stack.Children.Add(left);
-            stack.Children.Add(right);
-            stack.Children.Add(bar);
+            WideRoot.Children.Clear();
+            RightPanel.Children.Remove(ActionBar);
+            NarrowStack.Children.AddRange([LeftPanel, RightPanel, ActionBar]);
         }
         else
         {
-            stack.Children.Remove(left);
-            stack.Children.Remove(right);
-            stack.Children.Remove(bar);
-            right.RowDefinitions = new RowDefinitions("Auto,Auto,*,Auto");
-            right.VerticalAlignment = VerticalAlignment.Stretch;
-            activity.VerticalAlignment = VerticalAlignment.Stretch;
-            activityGrid.RowDefinitions = new RowDefinitions("Auto,70,*,27");
-            terminal.Height = double.NaN;
-            ReflowActionBar(false);
-            right.Children.Add(bar);
-            wide.Children.Add(left);
-            wide.Children.Add(right);
+            NarrowStack.Children.Clear();
+            RightPanel.Children.Add(ActionBar);
+            WideRoot.Children.AddRange([LeftPanel, RightPanel]);
+            LogBorder.Height = double.NaN;
         }
-
-        wideScroll.IsVisible = !narrow;
-        narrowRoot.IsVisible = narrow;
+        ReflowActionBar(columns: narrow ? 2 : 4);
+        WideScroll.IsVisible = !narrow;
+        NarrowRoot.IsVisible = narrow;
     }
 
+    /// <summary>
+    /// In a compact card the version follows the client without a label, and the address of the proxy has its own row. In
+    /// a tight one, such as those of a phone, every field of the client has its own row; in a slim one, the options too.
+    /// </summary>
+    private void ApplyDensity(bool compact, bool tight, bool slim)
+    {
+        if (density == (compact, tight, slim)) return;
+        density = (compact, tight, slim);
+        static void Place(Control control, int row, int column, int span = 1)
+        {
+            Grid.SetRow(control, row);
+            Grid.SetColumn(control, column);
+            Grid.SetColumnSpan(control, span);
+        }
+
+        FileGrid.RowDefinitions = new RowDefinitions(tight ? "Auto,Auto" : "Auto");
+        Place(FilePath, 0, 0, tight ? 3 : 1);
+        Place(BrowseButton, tight ? 1 : 0, tight ? 0 : 1);
+        Place(FolderButton, tight ? 1 : 0, tight ? 1 : 2);
+
+        SpeedGrid.RowDefinitions = new RowDefinitions(slim ? "Auto,Auto,Auto,Auto" : "Auto,Auto");
+        Place(UploadRandom, slim ? 1 : 0, slim ? 1 : 2, slim ? 2 : 1);
+        Place(DownloadLabel, slim ? 2 : 1, 0);
+        Place(DownloadBox, slim ? 2 : 1, 1);
+        Place(DownloadRandom, slim ? 3 : 1, slim ? 1 : 2, slim ? 2 : 1);
+
+        OptionsGrid.ColumnDefinitions = new ColumnDefinitions(tight ? "Auto,*" : compact ? "Auto,3*,Auto,2*" : "Auto,*,Auto,*");
+        if (compact && !tight) OptionsGrid.ColumnDefinitions[3].MinWidth = 82;
+        OptionsGrid.RowDefinitions = new RowDefinitions(tight ? "Auto,Auto,Auto,Auto,Auto,Auto" : "Auto,Auto,Auto");
+        VersionLabel.IsVisible = tight || !compact;
+        Place(FinishedLabel, tight ? 1 : 0, tight ? 0 : 2);
+        Place(FinishedBox, tight ? 1 : 0, tight ? 1 : 3);
+        Place(ClientLabel, tight ? 2 : 1, 0);
+        Place(ClientBox, tight ? 2 : 1, 1, compact && !tight ? 2 : 1);
+        Place(VersionLabel, tight ? 3 : 1, tight ? 0 : 2);
+        Place(VersionBox, tight ? 3 : 1, tight ? 1 : 3);
+        Place(StopLabel, tight ? 4 : 2, 0);
+        Place(StopBox, tight ? 4 : 2, 1, tight ? 1 : 2);
+        Place(StopLimit, tight ? 5 : 2, tight ? 1 : 3);
+
+        IdentityGrid.ColumnDefinitions = new ColumnDefinitions(tight ? "Auto,*" : "Auto,*,Auto,108");
+        IdentityGrid.RowDefinitions = new RowDefinitions(tight ? "Auto,Auto,Auto,Auto" : "Auto,Auto");
+        Place(PortLabel, tight ? 2 : 0, tight ? 0 : 2);
+        Place(PortBox, tight ? 2 : 0, tight ? 1 : 3);
+        Place(PeersLabel, tight ? 3 : 1, tight ? 0 : 2);
+        Place(PeersBox, tight ? 3 : 1, tight ? 1 : 3);
+
+        int address = compact ? 1 : 0, first = compact ? 0 : 2;
+        ProxyGrid.ColumnDefinitions = new ColumnDefinitions(compact ? "Auto,*,Auto,64" : "Auto,118,Auto,*,Auto,64");
+        ProxyGrid.RowDefinitions = new RowDefinitions(compact ? "Auto,Auto,Auto" : "Auto,Auto");
+        Place(ProxyTypeBox, 0, 1, compact ? 3 : 1);
+        Place(ProxyHostLabel, address, first);
+        Place(ProxyHostBox, address, first + 1);
+        Place(ProxyPortLabel, address, first + 2);
+        Place(ProxyPortBox, address, first + 3);
+        Place(ProxyLogin, address + 1, 0, compact ? 4 : 6);
+    }
+
+    /// <summary>The four action buttons stand on one row, or on two rows of two.</summary>
+    private void ReflowActionBar(int columns)
+    {
+        ActionBar.ColumnDefinitions = new ColumnDefinitions(columns == 2 ? "*,*" : "*,*,*,*");
+        ActionBar.RowDefinitions = new RowDefinitions(columns == 2 ? "44,44" : "44");
+        for (int index = 0; index < ActionBar.Children.Count; index++)
+        {
+            Grid.SetRow(ActionBar.Children[index], index / columns);
+            Grid.SetColumn(ActionBar.Children[index], index % columns);
+        }
+    }
+
+    /// <summary>A label too long for its button gives way to its short form, in smaller letters if that is still too long.</summary>
     private void OnActionLabelSizeChanged(object? sender, SizeChangedEventArgs e)
     {
         if (sender is not TextBlock label || e.NewSize.Width <= 0) return;
@@ -253,136 +252,71 @@ public partial class RatioTabView : UserControl
         };
         if (full.Length == 0) return;
 
-        FormattedText measured = new(full, CultureInfo.InvariantCulture, label.FlowDirection,
-            new Typeface(label.FontFamily, label.FontStyle, label.FontWeight, label.FontStretch),
-            label.FontSize, Brushes.White);
-        label.Text = Math.Ceiling(measured.Width) <= e.NewSize.Width ? full : compact;
+        label.ClearValue(TextBlock.FontSizeProperty);
+        double Measure(string text) => Math.Ceiling(new FormattedText(text, CultureInfo.InvariantCulture, label.FlowDirection,
+            new Typeface(label.FontFamily, label.FontStyle, label.FontWeight, label.FontStretch), label.FontSize, Brushes.White).Width);
+        label.Text = Measure(full) <= e.NewSize.Width ? full : compact;
+        double needed = Measure(label.Text);
+        if (needed > e.NewSize.Width) label.FontSize *= e.NewSize.Width / needed;
     }
 
-    // Action buttons occupy one row of four in landscape and two rows of two in portrait.
-    private void ReflowActionBar(bool narrow)
-    {
-        Grid? bar = this.FindControl<Grid>("ActionBar");
-        if (bar is null || bar.Children.Count < 4)
-        {
-            return;
-        }
-
-        if (narrow)
-        {
-            bar.ColumnDefinitions = new ColumnDefinitions("*,*");
-            bar.RowDefinitions = new RowDefinitions("44,44");
-            for (int i = 0; i < 4; i++)
-            {
-                Grid.SetRow(bar.Children[i], i / 2);
-                Grid.SetColumn(bar.Children[i], i % 2);
-            }
-        }
-        else
-        {
-            bar.ColumnDefinitions = new ColumnDefinitions("*,*,*,*");
-            bar.RowDefinitions = new RowDefinitions("44");
-            for (int i = 0; i < 4; i++)
-            {
-                Grid.SetRow(bar.Children[i], 0);
-                Grid.SetColumn(bar.Children[i], i);
-            }
-        }
-    }
+    // ── Torrents ──
 
     private async void OnBrowseClick(object? sender, RoutedEventArgs e) => await BrowseAsync();
 
     private async void OnAddFolderClick(object? sender, RoutedEventArgs e) => await AddFolderAsync();
 
-    private MainWindowViewModel? Window => this.FindAncestorOfType<MainView>()?.DataContext as MainWindowViewModel;
-
-    /// <summary>Opens one or more .torrent files: the first fills this tab when it is empty, the others open new tabs.</summary>
-    internal async Task BrowseAsync()
+    /// <summary>One picked file replaces the torrent of this tab; several open new tabs, the first in this one when it is empty.</summary>
+    internal Task BrowseAsync() => PickAsync(async (storage, target, start) =>
     {
-        RatioTabViewModel? target = Vm;
-        try
+        IReadOnlyList<IStorageFile> files = await storage.OpenFilePickerAsync(new FilePickerOpenOptions
         {
-            TopLevel? top = TopLevel.GetTopLevel(this);
-            if (top == null || target == null)
-            {
-                return;
-            }
-
-            IStorageFolder? start = null;
-            if (!string.IsNullOrEmpty(target.LastDirectory))
-            {
-                start = await top.StorageProvider.TryGetFolderFromPathAsync(target.LastDirectory);
-            }
-
-            var files = await top.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions
-            {
-                Title = Strings.PickTorrentsTitle,
-                AllowMultiple = true,
-                SuggestedStartLocation = start,
-                FileTypeFilter =
-                [
-                    new FilePickerFileType(Strings.TorrentFiles) { Patterns = ["*.torrent"] },
-                    new FilePickerFileType(Strings.AllFiles) { Patterns = ["*"] },
-                ],
-            });
-            if (files.Count == 0) return; // user cancelled
-
-            // One file replaces this tab's torrent, as before; several open in new tabs after this one.
-            if (files.Count == 1)
-            {
-                if (target.InputsEnabled) await OpenSingleAsync(target, files[0]);
-                return;
-            }
-            List<TorrentSource> sources = await ReadSourcesAsync(files);
-            if (Window is { } window) window.RequestAddTorrents(sources, target);
-        }
-        catch
-        {
-            // user cancelled or picker unavailable
-        }
-    }
+            Title = Strings.PickTorrentsTitle,
+            AllowMultiple = true,
+            SuggestedStartLocation = start,
+            FileTypeFilter =
+            [
+                new FilePickerFileType(Strings.TorrentFiles) { Patterns = ["*.torrent"] },
+                new FilePickerFileType(Strings.AllFiles) { Patterns = ["*"] },
+            ],
+        });
+        if (files.Count == 1) await OpenSingleAsync(target, files[0]);
+        else if (files.Count > 1) Window?.RequestAddTorrents(await ReadSourcesAsync(files), target);
+    });
 
     /// <summary>Adds every .torrent of a folder, through the platform picker (Android storage included).</summary>
-    internal async Task AddFolderAsync()
+    internal Task AddFolderAsync() => PickAsync(async (storage, target, start) =>
     {
-        RatioTabViewModel? target = Vm;
+        IReadOnlyList<IStorageFolder> folders = await storage.OpenFolderPickerAsync(new FolderPickerOpenOptions
+        {
+            Title = Strings.PickFolderTitle,
+            AllowMultiple = false,
+            SuggestedStartLocation = start,
+        });
+        if (folders.Count == 0 || Window is not { } window) return;
+        if (folders[0].TryGetLocalPath() is { Length: > 0 } local)
+        {
+            await window.AddPathsAsync([local], target);
+            return;
+        }
+        List<IStorageFile> files = [];
+        await foreach (IStorageItem item in folders[0].GetItemsAsync())
+            if (item is IStorageFile file && file.Name.EndsWith(".torrent", StringComparison.OrdinalIgnoreCase)) files.Add(file);
+        if (files.Count == 0) NotificationHub.Show(Strings.BatchTitle, Strings.FolderEmpty);
+        else window.RequestAddTorrents(await ReadSourcesAsync(files.OrderBy(file => file.Name, StringComparer.OrdinalIgnoreCase)), target);
+    });
+
+    /// <summary>Runs a picker for this tab, opened where its last torrent was. Cancelling one is not an error; anything else is shown.</summary>
+    private async Task PickAsync(Func<IStorageProvider, RatioTabViewModel, IStorageFolder?, Task> pick)
+    {
+        if (TopLevel.GetTopLevel(this)?.StorageProvider is not { } storage || Vm is not { } target) return;
         try
         {
-            TopLevel? top = TopLevel.GetTopLevel(this);
-            if (top == null || target == null || Window is not { } window) return;
-            IStorageFolder? start = string.IsNullOrEmpty(target.LastDirectory) ? null
-                : await top.StorageProvider.TryGetFolderFromPathAsync(target.LastDirectory);
-            var folders = await top.StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions
-            {
-                Title = Strings.PickFolderTitle,
-                AllowMultiple = false,
-                SuggestedStartLocation = start,
-            });
-            if (folders.FirstOrDefault() is not { } folder) return;
-            if (folder.TryGetLocalPath() is { Length: > 0 } local)
-            {
-                IReadOnlyList<TorrentSource> found = MainWindowViewModel.ExpandPaths([local]);
-                if (found.Count == 0) RatioMaster.Services.NotificationHub.Show(Strings.BatchTitle, Strings.FolderEmpty);
-                else window.RequestAddTorrents(found, target);
-                return;
-            }
-            List<IStorageFile> files = [];
-            await foreach (IStorageItem item in folder.GetItemsAsync())
-            {
-                if (item is IStorageFile file && file.Name.EndsWith(".torrent", StringComparison.OrdinalIgnoreCase)) files.Add(file);
-            }
-            files.Sort((left, right) => StringComparer.OrdinalIgnoreCase.Compare(left.Name, right.Name));
-            if (files.Count == 0)
-            {
-                RatioMaster.Services.NotificationHub.Show(Strings.BatchTitle, Strings.FolderEmpty);
-                return;
-            }
-            window.RequestAddTorrents(await ReadSourcesAsync(files), target);
+            IStorageFolder? start = string.IsNullOrEmpty(target.LastDirectory) ? null : await storage.TryGetFolderFromPathAsync(target.LastDirectory);
+            await pick(storage, target, start);
         }
-        catch
-        {
-            // user cancelled or picker unavailable
-        }
+        catch (OperationCanceledException) { }
+        catch (Exception error) { NotificationHub.Show(Strings.ActionFailedTitle, error.Message, error: true); }
     }
 
     /// <summary>Picked files as sources; one that cannot be read becomes an empty source, counted as invalid in the summary.</summary>
@@ -397,166 +331,96 @@ public partial class RatioTabView : UserControl
                 continue;
             }
             byte[]? data;
-            try { data = await ReadCappedAsync(file, MaxTorrentBytes); }
+            try { data = await ReadAsync(file); }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException) { data = null; }
             sources.Add(new TorrentSource(file.Name, Data: data ?? []));
         }
         return sources;
     }
 
-    private async Task OpenSingleAsync(RatioTabViewModel target, IStorageFile file)
+    private static async Task OpenSingleAsync(RatioTabViewModel target, IStorageFile file)
     {
-        string? path = file.TryGetLocalPath();
-        if (!string.IsNullOrEmpty(path))
+        if (file.TryGetLocalPath() is { Length: > 0 } path)
         {
-            // Desktop: a real filesystem path — load it directly (also seeds LastDirectory + restore).
             target.SetTorrentPath(path);
             return;
         }
 
-        // Android: the Storage Access Framework returns a content:// URI with no filesystem path, so
-        // TryGetLocalPath() is null. Read the bytes through the storage stream (which DOES resolve the
-        // content URI) and hand them to the VM. This branch has its OWN try/catch so a read failure is
-        // reported instead of vanishing into the outer picker-cancelled catch (a silent empty box).
+        // Android gives a document without a path. Reading it can fail: a cloud document that is not there, a grant taken back.
         byte[]? data;
-        try
+        try { data = await ReadAsync(file); }
+        catch (Exception)
         {
-            data = await ReadCappedAsync(file, MaxTorrentBytes);
-        }
-        catch
-        {
-            // e.g. a cloud/virtual document that can't be materialized, or a released read grant.
             target.ShowStatus(() => Strings.FileUnreadable);
             return;
         }
-
-        if (data is null)
-        {
-            // The "All files" filter lets the user pick anything, and a .torrent is tiny — the read is
-            // capped so a huge pick can't exhaust memory even when the provider reports no size.
-            target.ShowStatus(() => Strings.FileTooLarge);
-            return;
-        }
-
-        if (target.InputsEnabled)
-        {
-            target.SetTorrentContent(data, file.Name);
-        }
+        if (data is null) target.ShowStatus(() => Strings.FileTooLarge);
+        else target.SetTorrentContent(data, file.Name);
     }
 
-    // A .torrent's metainfo is at most a few MB even for very large torrents; cap the in-memory read well
-    // above that but low enough that an accidental pick (via the "All files" filter) can't exhaust memory.
-    private const ulong MaxTorrentBytes = 64UL * 1024 * 1024;
-
-    // Read a storage file fully into memory, but never buffer more than <paramref name="cap"/> bytes — the
-    // cap is enforced DURING the read, so a provider that reports an unknown (null) size can't trick us into
-    // slurping an unbounded file. Returns null if the content exceeds the cap.
-    private static async Task<byte[]?> ReadCappedAsync(IStorageFile file, ulong cap)
+    /// <summary>The content of a picked document, or null when it is too large to be a torrent: any file can be picked.</summary>
+    private static async Task<byte[]?> ReadAsync(IStorageFile file)
     {
-        using Stream s = await file.OpenReadAsync();
-        using MemoryStream ms = new();
-        byte[] buffer = new byte[81920];
-        int read;
-        while ((read = await s.ReadAsync(buffer)) > 0)
-        {
-            if ((ulong)ms.Length + (ulong)read > cap)
-            {
-                return null; // over the cap → stop before buffering the rest
-            }
-
-            ms.Write(buffer, 0, read);
-        }
-
-        return ms.ToArray();
+        using Stream stream = await file.OpenReadAsync();
+        return await stream.ReadToEndAsync(TorrentBencodeReader.MaxMetainfoBytes);
     }
+
+    // ── Log ──
 
     private async void OnCopyLogClick(object? sender, RoutedEventArgs e)
     {
         if (Vm is not { } vm || TopLevel.GetTopLevel(this)?.Clipboard is not { } clipboard) return;
         try { await clipboard.SetTextAsync(vm.VisibleLogText); }
-        catch (Exception ex) { RatioMaster.Services.NotificationHub.Show(Strings.CopyFailedTitle, ex.Message, error: true); }
+        catch (Exception ex) { NotificationHub.Show(Strings.CopyFailedTitle, ex.Message, error: true); }
     }
 
-    private async void OnSaveLogClick(object? sender, RoutedEventArgs e)
+    private async void OnSaveLogClick(object? sender, RoutedEventArgs e) => await PickAsync(async (storage, tab, _) =>
     {
-        TopLevel? top = TopLevel.GetTopLevel(this);
-        RatioTabViewModel? vm = Vm;
-        if (top == null || vm == null)
+        IStorageFile? file = await storage.SaveFilePickerAsync(new FilePickerSaveOptions
         {
-            return;
-        }
-
-        IStorageFile? file;
+            Title = Strings.SaveLogTitle,
+            SuggestedFileName = "ratiomaster-log.txt",
+            DefaultExtension = "txt",
+            FileTypeChoices = [new FilePickerFileType(Strings.TextFile) { Patterns = ["*.txt"] }],
+        });
+        if (file is null) return;
         try
         {
-            file = await top.StorageProvider.SaveFilePickerAsync(new FilePickerSaveOptions
+            // Closed before success is announced: the last bytes are written then.
+            using (Stream stream = await file.OpenWriteAsync())
             {
-                Title = Strings.SaveLogTitle,
-                SuggestedFileName = "ratiomaster-log.txt",
-                DefaultExtension = "txt",
-                FileTypeChoices = [new FilePickerFileType(Strings.TextFile) { Patterns = ["*.txt"] }],
-            });
-        }
-        catch
-        {
-            return; // picker unavailable / cancelled
-        }
-
-        if (file is null)
-        {
-            return;
-        }
-
-        // Report the write result — a failed save must not look like success.
-        try
-        {
-            using Stream stream = await file.OpenWriteAsync();
-            if (stream.CanSeek)
-            {
-                stream.SetLength(0);
+                if (stream.CanSeek) stream.SetLength(0);
+                await using StreamWriter writer = new(stream);
+                await writer.WriteAsync(tab.VisibleLogText);
             }
-
-            using StreamWriter writer = new(stream);
-            await writer.WriteAsync(vm.VisibleLogText);
-            await writer.FlushAsync();
             string name = file.Name;
-            vm.ShowStatus(() => Strings.LogSaved(name));
+            tab.ShowStatus(() => Strings.LogSaved(name));
         }
-        catch (Exception ex)
+        catch (Exception error)
         {
-            string reason = ex.Message;
-            vm.ShowStatus(() => Strings.LogSaveFailed(reason));
+            string reason = error.Message;
+            tab.ShowStatus(() => Strings.LogSaveFailed(reason));
         }
-    }
+    });
 
-    private static IReadOnlyList<string> DroppedPaths(DragEventArgs e) =>
+    // ── Drag and drop ──
+
+    private static string[] DroppedPaths(DragEventArgs e) =>
         e.DataTransfer?.TryGetFiles()?.Select(item => item.TryGetLocalPath()).OfType<string>().ToArray() ?? [];
 
-    private void OnDragOver(object? sender, DragEventArgs e)
-    {
-        // Honestly reflect what a drop will do: torrents and folders are accepted, anything else is not.
-        // Raised on every pointer move: the cheap name test runs before the file-system call.
-        bool acceptable = Vm is not null && DroppedPaths(e).Any(path => path.EndsWith(".torrent", StringComparison.OrdinalIgnoreCase)
-            || Directory.Exists(path));
-        e.DragEffects = acceptable ? DragDropEffects.Copy : DragDropEffects.None;
-    }
+    private static bool IsTorrentFile(string path) => path.EndsWith(".torrent", StringComparison.OrdinalIgnoreCase) && !Directory.Exists(path);
 
+    /// <summary>The cursor tells what a drop would do. Raised at every move: the name is tested before the disk.</summary>
+    private void OnDragOver(object? sender, DragEventArgs e) =>
+        e.DragEffects = Vm is not null && DroppedPaths(e).Any(path => IsTorrentFile(path) || Directory.Exists(path)) ? DragDropEffects.Copy : DragDropEffects.None;
+
+    /// <summary>One torrent dropped on a stopped tab replaces its torrent; anything else opens new tabs.</summary>
     private void OnDrop(object? sender, DragEventArgs e)
     {
-        if (Vm is not { } target)
-        {
-            return;
-        }
-
-        IReadOnlyList<string> paths = DroppedPaths(e);
-        // One torrent dropped on a stopped tab replaces its torrent; anything else opens new tabs.
-        if (paths.Count == 1 && !Directory.Exists(paths[0]) && paths[0].EndsWith(".torrent", StringComparison.OrdinalIgnoreCase)
-            && target.InputsEnabled)
-        {
-            target.SetTorrentPath(paths[0]);
-            return;
-        }
-        if (Window is { } window) window.RequestAddTorrents(MainWindowViewModel.ExpandPaths(paths), target);
+        if (Vm is not { } target) return;
+        string[] paths = DroppedPaths(e);
+        if (paths is [var path] && target.InputsEnabled && IsTorrentFile(path)) target.SetTorrentPath(path);
+        else _ = Window?.AddPathsAsync(paths, target);
     }
 }
 
@@ -567,10 +431,7 @@ public sealed class WideColumnsPanel : Panel
 
     protected override Size MeasureOverride(Size availableSize)
     {
-        if (Children.Count != 2)
-        {
-            return default;
-        }
+        if (Children.Count != 2) return default;
 
         double columnWidth = Math.Max(0, (availableSize.Width - ColumnSpacing) / 2);
         Control left = Children[0];
@@ -592,6 +453,42 @@ public sealed class WideColumnsPanel : Panel
             Children[1].Arrange(new Rect(columnWidth + ColumnSpacing, 0, columnWidth, finalSize.Height));
         }
 
+        return finalSize;
+    }
+}
+
+/// <summary>Two groups of controls on one row, the second one at its end; on two rows when they do not fit side by side.</summary>
+public sealed class OneOrTwoRowsPanel : Panel
+{
+    private const double Gap = 6;
+
+    protected override Size MeasureOverride(Size availableSize)
+    {
+        if (Children.Count != 2) return default;
+        Control first = Children[0], second = Children[1];
+        second.Measure(Size.Infinity);
+        first.Measure(Size.Infinity);
+        double together = first.DesiredSize.Width + Gap + second.DesiredSize.Width;
+        if (together <= availableSize.Width) return new Size(together, Math.Max(first.DesiredSize.Height, second.DesiredSize.Height));
+        first.Measure(availableSize);
+        second.Measure(availableSize);
+        return new Size(Math.Max(first.DesiredSize.Width, second.DesiredSize.Width), first.DesiredSize.Height + second.DesiredSize.Height);
+    }
+
+    protected override Size ArrangeOverride(Size finalSize)
+    {
+        if (Children.Count != 2) return finalSize;
+        Control first = Children[0], second = Children[1];
+        if (first.DesiredSize.Width + Gap + second.DesiredSize.Width <= finalSize.Width)
+        {
+            first.Arrange(new Rect(0, 0, first.DesiredSize.Width, finalSize.Height));
+            second.Arrange(new Rect(finalSize.Width - second.DesiredSize.Width, 0, second.DesiredSize.Width, finalSize.Height));
+        }
+        else
+        {
+            first.Arrange(new Rect(0, 0, finalSize.Width, first.DesiredSize.Height));
+            second.Arrange(new Rect(0, first.DesiredSize.Height, finalSize.Width, second.DesiredSize.Height));
+        }
         return finalSize;
     }
 }

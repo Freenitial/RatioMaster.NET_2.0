@@ -1,7 +1,3 @@
-using System;
-using System.Linq;
-using Avalonia.VisualTree;
-using System.Threading.Tasks;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Notifications;
@@ -11,6 +7,8 @@ using Avalonia.Interactivity;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
+using CommunityToolkit.Mvvm.Input;
 using RatioMaster.Localization;
 using RatioMaster.Services;
 using RatioMaster.ViewModels;
@@ -29,13 +27,10 @@ public partial class MainView : UserControl
     // area — no clipping, no overflow. Desktop leaves ScaledContent untouched (plain stretch, no scale).
     private const double MobileScale = 1.25;
 
-    private ScrollViewer? tabScroll;
-    private Button? tabLeftBtn;
-    private Button? tabRightBtn;
-    private WrapPanel? statsPanel;
-    private TextBlock? statusText;
-    private Grid? scaledContent;
+    private const int MaximumNotifications = 3;
     private WindowNotificationManager? notifications;
+    private TopLevel? host;
+    private readonly Queue<(string Title, string Message, bool Error)> waitingNotifications = new();
     private TaskCompletionSource<CloseDecision?>? closeDialog;
     private IInputElement? focusBeforeCloseDialog;
     private IInputElement? focusBeforeInfoOverlay;
@@ -48,18 +43,8 @@ public partial class MainView : UserControl
     {
         InitializeComponent();
 
-        scaledContent = this.FindControl<Grid>("ScaledContent");
-        tabScroll = this.FindControl<ScrollViewer>("TabScroll");
-        tabLeftBtn = this.FindControl<Button>("TabLeftBtn");
-        tabRightBtn = this.FindControl<Button>("TabRightBtn");
-        statsPanel = this.FindControl<WrapPanel>("StatsPanel");
-        statusText = this.FindControl<TextBlock>("StatusTextBlock");
-        if (tabScroll is not null)
-        {
-            tabScroll.ScrollChanged += (_, _) => UpdateTabArrows();
-            tabScroll.SizeChanged += (_, _) => UpdateTabArrows();
-        }
-
+        TabScroll.ScrollChanged += (_, _) => UpdateTabArrows();
+        TabScroll.SizeChanged += (_, _) => UpdateTabArrows();
         SizeChanged += (_, _) =>
         {
             UpdateStatusBarDensity();
@@ -68,12 +53,12 @@ public partial class MainView : UserControl
 
         // Android only: pin ScaledContent top-left and magnify it. Both the transform and the MobileInsets
         // subscription are Android-exclusive, so desktop keeps a plain stretched grid with zero overhead.
-        if (OperatingSystem.IsAndroid() && scaledContent is not null)
+        if (OperatingSystem.IsAndroid())
         {
-            scaledContent.HorizontalAlignment = HorizontalAlignment.Left;
-            scaledContent.VerticalAlignment = VerticalAlignment.Top;
-            scaledContent.RenderTransformOrigin = new RelativePoint(0, 0, RelativeUnit.Relative);
-            scaledContent.RenderTransform = new ScaleTransform { ScaleX = MobileScale, ScaleY = MobileScale };
+            ScaledContent.HorizontalAlignment = HorizontalAlignment.Left;
+            ScaledContent.VerticalAlignment = VerticalAlignment.Top;
+            ScaledContent.RenderTransformOrigin = new RelativePoint(0, 0, RelativeUnit.Relative);
+            ScaledContent.RenderTransform = new ScaleTransform { ScaleX = MobileScale, ScaleY = MobileScale };
             MobileInsets.Changed += Relayout;
         }
 
@@ -89,7 +74,6 @@ public partial class MainView : UserControl
             if (observedMain is not null) observedMain.PropertyChanged += OnMainPropertyChanged;
         };
         DetachedFromVisualTree += (_, _) => CancelCloseDialog();
-        AddHandler(KeyDownEvent, OnDialogKeyDown, RoutingStrategies.Tunnel);
     }
 
     internal Task<CloseDecision?> ShowCloseDialogAsync(bool canMinimizeToTray)
@@ -106,12 +90,12 @@ public partial class MainView : UserControl
 
         closeDialog = new(TaskCreationOptions.RunContinuationsAsynchronously);
         focusBeforeCloseDialog = TopLevel.GetTopLevel(this)?.FocusManager?.GetFocusedElement();
-        this.FindControl<CheckBox>("RememberCloseSetting")!.IsChecked = false;
-        this.FindControl<Button>("BackgroundCloseButton")!.IsVisible = canMinimizeToTray;
-        this.FindControl<TextBlock>("TrayUnavailableText")!.IsVisible = !canMinimizeToTray;
-        this.FindControl<Grid>("MainContent")!.IsEnabled = false;
-        this.FindControl<Border>("CloseOverlay")!.IsVisible = true;
-        this.FindControl<Button>("CancelCloseButton")!.Focus();
+        RememberCloseSetting.IsChecked = false;
+        BackgroundCloseButton.IsVisible = canMinimizeToTray;
+        TrayUnavailableText.IsVisible = !canMinimizeToTray;
+        MainContent.IsEnabled = false;
+        CloseOverlay.IsVisible = true;
+        CancelCloseButton.Focus();
         return closeDialog.Task;
     }
 
@@ -121,9 +105,30 @@ public partial class MainView : UserControl
         NotificationHub.Requested -= OnNotification;
         MobileInsets.Changed -= Relayout;
         CancelCloseDialog();
-        if (notifications?.Parent is Panel layer) layer.Children.Remove(notifications);
-        notifications = null;
+        AttachTo(null);
         DataContext = null; // also leaves the window model's PropertyChanged
+    }
+
+    /// <summary>
+    /// The shortcuts and the messages belong to the window: a key pressed while no control has the focus only reaches
+    /// the window itself. Android shows the same view in a new window each time its activity is created again.
+    /// </summary>
+    private void AttachTo(TopLevel? top)
+    {
+        if (ReferenceEquals(top, host)) return;
+        if (host is not null)
+        {
+            host.RemoveHandler(KeyDownEvent, OnShortcut);
+            host.PropertyChanged -= OnHostPropertyChanged;
+            if (notifications?.Parent is Panel layer) layer.Children.Remove(notifications);
+            notifications = null;
+        }
+        host = top;
+        if (host is null) return;
+        host.AddHandler(KeyDownEvent, OnShortcut, RoutingStrategies.Tunnel);
+        host.PropertyChanged += OnHostPropertyChanged;
+        notifications = new WindowNotificationManager(host) { Position = NotificationPosition.BottomRight, MaxItems = MaximumNotifications };
+        ShowWaitingNotifications();
     }
 
     internal bool TryDismissDialog()
@@ -133,30 +138,22 @@ public partial class MainView : UserControl
             CancelCloseDialog();
             return true;
         }
-        if (DataContext is MainWindowViewModel { HasPendingBatch: true } batch)
+        if (DataContext is not MainWindowViewModel window) return false;
+        IRelayCommand? dismiss = window switch
         {
-            batch.CancelBatchCommand.Execute(null);
-            return true;
-        }
-        if (DataContext is MainWindowViewModel { ChangelogOpen: true } changelog)
-        {
-            changelog.CloseChangelogCommand.Execute(null);
-            return true;
-        }
-        if (DataContext is MainWindowViewModel { AboutOpen: true } about)
-        {
-            about.CloseAboutCommand.Execute(null);
-            return true;
-        }
-
-        if (DataContext is MainWindowViewModel { SelectedTab: { ManualUpdatePending: true } tab })
-        {
-            tab.CancelManualUpdateCommand.Execute(null);
-            return true;
-        }
-
-        return this.GetVisualDescendants().OfType<RatioTabView>().Any(view => view.DismissSizeTip());
+            { HasPendingBatch: true } => window.CancelBatchCommand,
+            { ChangelogOpen: true } => window.CloseChangelogCommand,
+            { AboutOpen: true } => window.CloseAboutCommand,
+            { SelectedTab: { ManualUpdatePending: true } tab } => tab.CancelManualUpdateCommand,
+            _ => null,
+        };
+        if (dismiss is null) return TabView?.DismissSizeTip() == true;
+        dismiss.Execute(null);
+        return true;
     }
+
+    /// <summary>The view of the selected tab: one view shows them all in turn.</summary>
+    private RatioTabView? TabView => this.GetVisualDescendants().OfType<RatioTabView>().FirstOrDefault();
 
     internal void CancelCloseDialog() => CompleteCloseDialog(null);
 
@@ -185,10 +182,10 @@ public partial class MainView : UserControl
         }
 
         CloseDecision? decision = behavior is { } choice
-            ? new CloseDecision(choice, this.FindControl<CheckBox>("RememberCloseSetting")!.IsChecked == true)
+            ? new CloseDecision(choice, RememberCloseSetting.IsChecked == true)
             : null;
         closeDialog = null;
-        this.FindControl<Border>("CloseOverlay")!.IsVisible = false;
+        CloseOverlay.IsVisible = false;
         RefreshInteractionState();
         focusBeforeCloseDialog?.Focus();
         focusBeforeCloseDialog = null;
@@ -203,11 +200,16 @@ public partial class MainView : UserControl
 
     private void OnMainPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
     {
+        if (e.PropertyName == nameof(MainWindowViewModel.SelectedTab))
+        {
+            ShowSelectedTab();
+            return;
+        }
         if (e.PropertyName == nameof(MainWindowViewModel.HasPendingBatch))
         {
             RefreshInteractionState();
             if (observedMain?.HasPendingBatch == true)
-                Dispatcher.UIThread.Post(() => this.FindControl<Button>("CancelBatchButton")?.Focus(), DispatcherPriority.Input);
+                Dispatcher.UIThread.Post(() => CancelBatchButton.Focus(), DispatcherPriority.Input);
             return;
         }
         if (e.PropertyName != nameof(MainWindowViewModel.HasInfoOverlay)) return;
@@ -220,7 +222,7 @@ public partial class MainView : UserControl
             Dispatcher.UIThread.Post(() =>
             {
                 if (closeDialog is not null || observedMain?.HasInfoOverlay != true) return;
-                this.FindControl<Button>(observedMain.ChangelogOpen ? "ChangelogBackButton" : "AboutCloseButton")?.Focus();
+                (observedMain.ChangelogOpen ? ChangelogBackButton : AboutCloseButton).Focus();
             }, DispatcherPriority.Input);
         }
         else
@@ -230,78 +232,63 @@ public partial class MainView : UserControl
         }
     }
 
-    private void RefreshInteractionState() => this.FindControl<Grid>("MainContent")!.IsEnabled =
+    private void RefreshInteractionState() => MainContent.IsEnabled =
         closeDialog is null && observedMain?.HasInfoOverlay != true && observedMain?.HasPendingBatch != true;
 
-    private async void OnDialogKeyDown(object? sender, KeyEventArgs e)
+    private async void OnShortcut(object? sender, KeyEventArgs e)
     {
         if (e.Key == Key.Escape && TryDismissDialog())
         {
             e.Handled = true;
             return;
         }
-        if (DataContext is not MainWindowViewModel { IsShuttingDown: false, HasInfoOverlay: false, HasPendingBatch: false } vm
-            || closeDialog is not null || vm.SelectedTab is not { ManualUpdatePending: false } tab) return;
-        bool control = e.KeyModifiers == KeyModifiers.Control;
-        bool controlShift = e.KeyModifiers == (KeyModifiers.Control | KeyModifiers.Shift);
-        try
+        if (DataContext is not MainWindowViewModel { IsShuttingDown: false, HasInfoOverlay: false, HasPendingBatch: false } window
+            || closeDialog is not null || window.SelectedTab is not { ManualUpdatePending: false } tab) return;
+
+        // On macOS shortcuts use Command; Control keeps working there for those used to it.
+        KeyModifiers modifiers = OperatingSystem.IsMacOS() && e.KeyModifiers.HasFlag(KeyModifiers.Meta)
+            ? e.KeyModifiers ^ (KeyModifiers.Meta | KeyModifiers.Control) : e.KeyModifiers;
+        if (Shortcut(window, tab, modifiers, e.Key) is not { } action) return;
+        e.Handled = true;
+        try { await action(); }
+        catch (Exception error) { NotificationHub.Show(Strings.ActionFailedTitle, error.Message, error: true); }
+    }
+
+    /// <summary>What a key does now, or null: a shortcut that cannot act leaves its key to the focused control.</summary>
+    private Func<Task>? Shortcut(MainWindowViewModel window, RatioTabViewModel tab, KeyModifiers modifiers, Key key)
+    {
+        const KeyModifiers Control = KeyModifiers.Control, ControlShift = KeyModifiers.Control | KeyModifiers.Shift;
+        return (modifiers, key) switch
         {
-            if (e.Key == Key.F5 && e.KeyModifiers == KeyModifiers.None && tab.ManualUpdateCommand.CanExecute(null))
-            {
-                e.Handled = true;
-                tab.ManualUpdateCommand.Execute(null);
-            }
-            else if (control && e.Key == Key.O && tab.InputsEnabled)
-            {
-                e.Handled = true;
-                if (this.GetVisualDescendants().OfType<RatioTabView>().FirstOrDefault() is { } view) await view.BrowseAsync();
-            }
-            else if (controlShift && e.Key == Key.O)
-            {
-                e.Handled = true;
-                if (this.GetVisualDescendants().OfType<RatioTabView>().FirstOrDefault() is { } view) await view.AddFolderAsync();
-            }
-            else if (control && e.Key == Key.T)
-            {
-                e.Handled = true;
-                vm.AddTabCommand.Execute(null);
-            }
-            else if (control && e.Key == Key.W)
-            {
-                e.Handled = true;
-                await vm.CloseTabCommand.ExecuteAsync(tab);
-            }
-            else if (control && e.Key == Key.Enter && tab.StartCommand.CanExecute(null))
-            {
-                e.Handled = true;
-                await tab.StartCommand.ExecuteAsync(null);
-            }
-            else if (control && e.Key == Key.OemPeriod && tab.StopCommand.CanExecute(null))
-            {
-                e.Handled = true;
-                await tab.StopCommand.ExecuteAsync(null);
-            }
-            else if (controlShift && e.Key == Key.C)
-            {
-                e.Handled = true;
-                if (TopLevel.GetTopLevel(this)?.Clipboard is { } clipboard) await clipboard.SetTextAsync(tab.HashHex);
-            }
+            (KeyModifiers.None, Key.F5) when tab.ManualUpdateCommand.CanExecute(null) => () => Execute(tab.ManualUpdateCommand),
+            (Control, Key.O) when tab.InputsEnabled && TabView is { } view => view.BrowseAsync,
+            (ControlShift, Key.O) when TabView is { } view => view.AddFolderAsync,
+            (Control, Key.T) => () => Execute(window.AddTabCommand),
+            (Control, Key.W) => () => window.CloseTabCommand.ExecuteAsync(tab),
+            (Control, Key.Tab) => () => Select(1),
+            (ControlShift, Key.Tab) => () => Select(-1),
+            (Control, Key.Enter) when tab.StartCommand.CanExecute(null) => () => tab.StartCommand.ExecuteAsync(null),
+            (Control, Key.OemPeriod) when tab.StopCommand.CanExecute(null) => () => tab.StopCommand.ExecuteAsync(null),
+            (ControlShift, Key.C) when TopLevel.GetTopLevel(this)?.Clipboard is { } clipboard => () => clipboard.SetTextAsync(tab.HashHex),
+            _ => null,
+        };
+
+        Task Select(int step)
+        {
+            window.SelectNeighbour(step);
+            return Task.CompletedTask;
         }
-        catch (Exception ex) { NotificationHub.Show(Strings.ActionFailedTitle, ex.Message, error: true); }
+
+        static Task Execute(IRelayCommand command)
+        {
+            command.Execute(null);
+            return Task.CompletedTask;
+        }
     }
 
     private void OnLoaded(object? sender, RoutedEventArgs e)
     {
-        TopLevel? top = TopLevel.GetTopLevel(this);
-        if (top is not null)
-        {
-            // Idempotent: guarded so a detach/reattach can't leak a second notification manager.
-            notifications ??= new WindowNotificationManager(top)
-            {
-                Position = NotificationPosition.BottomRight,
-                MaxItems = 3,
-            };
-        }
+        if (TopLevel.GetTopLevel(this) is { } top) AttachTo(top);
 
         if (DataContext is MainWindowViewModel { StartupWarningShown: false, StartupWarning: { Length: > 0 } warning } model)
         {
@@ -312,15 +299,16 @@ public partial class MainView : UserControl
         // A view rebuilt for another language opens over the same state: an open panel stays modal and focused.
         RefreshInteractionState();
         infoOverlayActive = observedMain?.HasInfoOverlay == true;
-        string? focus = observedMain switch
+        Control? focus = observedMain switch
         {
-            { HasPendingBatch: true } => "CancelBatchButton",
-            { ChangelogOpen: true } => "ChangelogBackButton",
-            { AboutOpen: true } => "LanguageBox",
+            { HasPendingBatch: true } => CancelBatchButton,
+            { ChangelogOpen: true } => ChangelogBackButton,
+            { AboutOpen: true } => LanguageBox,
             _ => null,
         };
-        if (focus is not null) Dispatcher.UIThread.Post(() => this.FindControl<Control>(focus)?.Focus(), DispatcherPriority.Input);
+        if (focus is not null) Dispatcher.UIThread.Post(() => focus.Focus(), DispatcherPriority.Input);
         UpdateTabArrows();
+        ShowSelectedTab();
         UpdateStatusBarDensity();
         Relayout(); // RenderScaling is available while the TopLevel is attached.
     }
@@ -332,77 +320,46 @@ public partial class MainView : UserControl
     /// </summary>
     private void Relayout()
     {
-        if (!OperatingSystem.IsAndroid() || scaledContent is null)
-        {
-            return;
-        }
+        if (!OperatingSystem.IsAndroid()) return;
 
-        // Insets arrive in PHYSICAL pixels; the layout works in DIPs → divide by RenderScaling.
-        double scaling = TopLevel.GetTopLevel(this)?.RenderScaling ?? 1.0;
-        if (scaling <= 0)
-        {
-            scaling = 1.0;
-        }
+        double scaling = TopLevel.GetTopLevel(this)?.RenderScaling is > 0 and var value ? value : 1;
+        Thickness bars = MobileInsets.Bars, gestures = Bounds.Width > Bounds.Height ? MobileInsets.Gestures : default;
+        double left = Math.Max(bars.Left, gestures.Left) / scaling, right = Math.Max(bars.Right, gestures.Right) / scaling;
+        double top = bars.Top / scaling, bottom = Math.Max(bars.Bottom, MobileInsets.MandatoryGestures.Bottom) / scaling;
 
-        Thickness p = MobileInsets.Physical;
-        Thickness m = MobileInsets.MandatoryPhysical;
-        double left = p.Left / scaling;
-        double top = p.Top / scaling;
-        double right = p.Right / scaling;
-        // The visible home strip (gesture nav) can be taller than the thin nav-bar inset → reserve the max.
-        double bottom = Math.Max(p.Bottom, m.Bottom) / scaling;
-
-        // Landscape: a side nav bar is sometimes reported only as a gesture inset, so widen L/R to cover it.
-        if (Bounds.Width > Bounds.Height)
-        {
-            Thickness g = MobileInsets.GesturesPhysical;
-            left = Math.Max(left, g.Left / scaling);
-            right = Math.Max(right, g.Right / scaling);
-        }
-
-        // Offset by the top-left inset; the transform origin is (0,0) so no bottom/right margin is needed —
-        // the explicit Width/Height (below) already stops the scaled box short of the bottom/right insets.
-        scaledContent.Margin = new Thickness(left, top, 0, 0);
-
-        // The grid is pre-scale, so divide the available safe box by the scale to get its layout size.
-        double w = (Bounds.Width - left - right) / MobileScale;
-        double h = (Bounds.Height - top - bottom) / MobileScale;
-        scaledContent.Width = w > 0 ? w : double.NaN;
-        scaledContent.Height = h > 0 ? h : double.NaN;
+        // The content grows from its top left corner, so its size before scaling is the safe area divided by the scale.
+        ScaledContent.Margin = new Thickness(left, top, 0, 0);
+        double width = (Bounds.Width - left - right) / MobileScale, height = (Bounds.Height - top - bottom) / MobileScale;
+        ScaledContent.Width = width > 0 ? width : double.NaN;
+        ScaledContent.Height = height > 0 ? height : double.NaN;
     }
 
     // ── Tab overflow: arrows + wheel/swipe, no scrollbar ──
+    private double MaximumTabOffset => Math.Max(0, TabScroll.Extent.Width - TabScroll.Viewport.Width);
+
     private void UpdateTabArrows()
     {
-        if (tabScroll is null)
-        {
-            return;
-        }
-
-        double max = tabScroll.Extent.Width - tabScroll.Viewport.Width;
-        double x = tabScroll.Offset.X;
-        bool overflow = max > 1;
-        if (tabLeftBtn is not null)
-        {
-            tabLeftBtn.IsVisible = overflow && x > 1;
-        }
-
-        if (tabRightBtn is not null)
-        {
-            tabRightBtn.IsVisible = overflow && x < max - 1;
-        }
+        TabLeftBtn.IsVisible = MaximumTabOffset > 1 && TabScroll.Offset.X > 1;
+        TabRightBtn.IsVisible = MaximumTabOffset > 1 && TabScroll.Offset.X < MaximumTabOffset - 1;
     }
+
+    /// <summary>
+    /// The selected tab can be one just added, or lie outside the visible part of a full strip. An arrow that appears
+    /// takes some of the width: the second pass allows for it.
+    /// </summary>
+    private void ShowSelectedTab() => Dispatcher.UIThread.Post(() =>
+    {
+        for (int pass = 0; pass < 2 && observedMain?.SelectedTab is { } tab; pass++)
+        {
+            TabStrip.ContainerFromItem(tab)?.BringIntoView();
+            UpdateTabArrows();
+            UpdateLayout();
+        }
+    }, DispatcherPriority.Background);
 
     private void ScrollTabs(double delta)
     {
-        if (tabScroll is null)
-        {
-            return;
-        }
-
-        double max = Math.Max(0, tabScroll.Extent.Width - tabScroll.Viewport.Width);
-        double x = Math.Clamp(tabScroll.Offset.X + delta, 0, max);
-        tabScroll.Offset = new Vector(x, tabScroll.Offset.Y);
+        TabScroll.Offset = TabScroll.Offset.WithX(Math.Clamp(TabScroll.Offset.X + delta, 0, MaximumTabOffset));
         UpdateTabArrows();
     }
 
@@ -414,38 +371,51 @@ public partial class MainView : UserControl
     {
         // Translate vertical wheel / trackpad swipe into horizontal tab scrolling.
         double delta = (e.Delta.Y != 0 ? e.Delta.Y : e.Delta.X) * -80;
-        if (delta != 0)
-        {
-            ScrollTabs(delta);
-            e.Handled = true;
-        }
+        if (delta == 0) return;
+        ScrollTabs(delta);
+        e.Handled = true;
     }
 
     // ── Status bar: shrink the gaps (and the status-text width) progressively as the view narrows ──
     private void UpdateStatusBarDensity()
     {
-        double w = Bounds.Width;
-        if (w <= 0)
-        {
-            return;
-        }
+        if (Bounds.Width <= 0) return;
 
-        // t: 0 at/below 540px (tightest) → 1 at/above 980px (roomy).
-        double t = Math.Clamp((w - 540) / (980 - 540), 0, 1);
-        if (statsPanel is not null)
-        {
-            statsPanel.ItemSpacing = Math.Round(6 + t * (24 - 6));
-        }
+        // From 0 at 540 pixels and below (tightest) to 1 at 980 and above (roomy).
+        double room = Math.Clamp((Bounds.Width - 540) / (980 - 540), 0, 1);
+        StatsPanel.ItemSpacing = Math.Round(double.Lerp(6, 24, room));
 
-        if (statusText is not null)
-        {
-            // Below ~500px the 7 stat blocks need the whole bar, so the status text steps aside.
-            statusText.IsVisible = w >= 500;
-            statusText.MaxWidth = Math.Round(70 + t * (320 - 70));
-        }
+        // On a narrow window the counters need the whole bar, and the tabs the whole strip: texts step aside.
+        StatusTextBlock.IsVisible = LocalIpLabel.IsVisible = Bounds.Width >= 500;
+        StatusTextBlock.MaxWidth = Math.Round(double.Lerp(70, 320, room));
     }
 
-    private void OnNotification(string title, string message, bool error) =>
-        Dispatcher.UIThread.Post(() => notifications?.Show(
-            new Notification(title, message, error ? NotificationType.Error : NotificationType.Information)));
+    private void OnNotification(string title, string message, bool error) => Dispatcher.UIThread.Post(() =>
+    {
+        // Shown in a hidden or minimized window, a message would expire before anybody sees it: it waits instead.
+        if (notifications is null || !WindowVisible)
+        {
+            if (waitingNotifications.Count == MaximumNotifications) waitingNotifications.Dequeue();
+            waitingNotifications.Enqueue((title, message, error));
+        }
+        else ShowNotification(title, message, error);
+    });
+
+    private void ShowNotification(string title, string message, bool error) => notifications?.Show(
+        new Notification(title, message, error ? NotificationType.Error : NotificationType.Information,
+            TimeSpan.FromSeconds(error ? 12 : 5)));
+
+    private bool WindowVisible => TopLevel.GetTopLevel(this) is not Window window
+        || (window.IsVisible && window.WindowState != WindowState.Minimized);
+
+    private void OnHostPropertyChanged(object? sender, AvaloniaPropertyChangedEventArgs e)
+    {
+        if (e.Property == Window.WindowStateProperty || e.Property == IsVisibleProperty) ShowWaitingNotifications();
+    }
+
+    private void ShowWaitingNotifications()
+    {
+        if (notifications is null || !WindowVisible) return;
+        while (waitingNotifications.TryDequeue(out var waiting)) ShowNotification(waiting.Title, waiting.Message, waiting.Error);
+    }
 }

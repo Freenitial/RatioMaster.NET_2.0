@@ -1,8 +1,5 @@
 namespace RatioMaster.Services;
 
-using System;
-using System.Collections.Generic;
-using System.IO;
 using System.Reflection;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -30,13 +27,15 @@ internal static class ChangelogDocument
         string version = string.Empty;
         void FinishParagraph()
         {
-            string text = PlainText(paragraph.ToString().Trim());
+            string text = paragraph.ToString().Trim();
             paragraph.Clear();
             if (text.Length == 0) return;
-            int separator = text.IndexOf(" — ", StringComparison.Ordinal);
+
+            // "**Title** - description". Without a bold title, a dash is only part of the sentence.
+            int separator = text.StartsWith("**", StringComparison.Ordinal) ? text.IndexOf("** - ", 2, StringComparison.Ordinal) : -1;
             items.Add(separator > 0
-                ? new ChangelogItem(text[..separator], text[(separator + 3)..])
-                : new ChangelogItem(string.Empty, text));
+                ? new ChangelogItem(PlainText(text[2..separator]), PlainText(text[(separator + 5)..]))
+                : new ChangelogItem(string.Empty, PlainText(text)));
         }
         void FinishRelease()
         {

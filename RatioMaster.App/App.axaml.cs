@@ -1,14 +1,14 @@
-using System;
-using System.Collections.Generic;
-using System.Threading.Tasks;
+using System.Runtime.InteropServices;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Markup.Xaml;
 using Avalonia.Media;
 using Avalonia.Platform;
+using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using CommunityToolkit.Mvvm.Input;
+using RatioMaster.Controls;
 using RatioMaster.Localization;
 using RatioMaster.Services;
 using RatioMaster.ViewModels;
@@ -22,9 +22,19 @@ public partial class App : Application
     private MainWindow? mainWindow;
     private ISingleViewApplicationLifetime? singleViewLifetime;
     private TrayIcon? trayIcon;
-    private NativeMenuItem? trayShow, trayStart, trayStop, trayExit;
+    private NativeMenuItem? trayShow, trayStart, trayStop, trayExit, applicationAbout;
     private Task? shutdownTask;
     private bool closeDecisionPending;
+    private DateTime lastErrorToast;
+
+    /// <summary>
+    /// How long a system shutdown or sign-out may wait for the last tracker notifications. Windows shows
+    /// "this app is preventing shutdown" after five seconds.
+    /// </summary>
+    private static readonly TimeSpan SystemShutdownLimit = TimeSpan.FromSeconds(3);
+
+    // Held for the life of the process: a collected registration restores the default signal action.
+    private static readonly List<PosixSignalRegistration> Signals = [];
 
     internal bool DesktopShutdownAllowed { get; private set; }
 
@@ -41,13 +51,16 @@ public partial class App : Application
 
     public override void Initialize()
     {
+        Name = "RatioMaster.NET"; // the application menu of macOS
         Language.CaptureSystemLanguage();
         AppLanguage.UseEnglishResources();
         AvaloniaXamlLoader.Load(this);
+        SmoothWheel.Enable();
     }
 
     public override void OnFrameworkInitializationCompleted()
     {
+        ReportUnexpectedErrors();
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
             MainWindowViewModel vm = new();
@@ -79,6 +92,8 @@ public partial class App : Application
                 trayIcon?.Dispose();
                 trayIcon = null;
             }
+            WatchTermination();
+            WatchActivation(window, vm);
             if (StartupFiles.Count > 0) Dispatcher.UIThread.Post(() => OpenFiles(vm, StartupFiles), DispatcherPriority.Background);
         }
         else if (ApplicationLifetime is ISingleViewApplicationLifetime singleView)
@@ -94,14 +109,68 @@ public partial class App : Application
         }
 
         ApplyThemeStrings();
+        SetupApplicationMenu();
         Language.Changed += () => Dispatcher.UIThread.Post(RebuildForLanguage);
         base.OnFrameworkInitializationCompleted();
     }
 
-    private static void OpenFiles(MainWindowViewModel vm, IReadOnlyList<string> files)
+    private static void OpenFiles(MainWindowViewModel vm, IReadOnlyList<string> files) =>
+        _ = vm.AddPathsAsync(files, vm.SelectedTab);
+
+    /// <summary>
+    /// An error in one action must not end every running session: it is recorded in errors.log and shown, and the
+    /// application goes on. An error outside the interface thread cannot be survived; the session is saved first.
+    /// </summary>
+    private void ReportUnexpectedErrors()
     {
-        if (files.Count == 0 || vm.IsShuttingDown) return;
-        vm.RequestAddTorrents(MainWindowViewModel.ExpandPaths(files), vm.SelectedTab);
+        Dispatcher.UIThread.UnhandledException += (_, e) =>
+        {
+            e.Handled = true;
+            ErrorLog.Write(e.Exception);
+
+            // A failing layout or animation repeats at every frame: one message is enough.
+            if (DateTime.UtcNow - lastErrorToast < TimeSpan.FromSeconds(30)) return;
+            lastErrorToast = DateTime.UtcNow;
+            NotificationHub.Show(Strings.ActionFailedTitle, e.Exception.Message, error: true);
+        };
+        AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+        {
+            if (e.ExceptionObject is Exception error) ErrorLog.Write(error);
+            try { desktopViewModel?.SaveSession(); }
+            catch (Exception) { }
+        };
+    }
+
+    /// <summary>
+    /// Linux and macOS end applications with signals (kill, Ctrl+C, closing the terminal, some session managers):
+    /// the first one quits as the menu does, a second one ends the process at once.
+    /// </summary>
+    private void WatchTermination()
+    {
+        if (OperatingSystem.IsWindows() || OperatingSystem.IsAndroid()) return;
+        int received = 0;
+        foreach (PosixSignal signal in new[] { PosixSignal.SIGTERM, PosixSignal.SIGINT, PosixSignal.SIGHUP })
+        {
+            Signals.Add(PosixSignalRegistration.Create(signal, context =>
+            {
+                if (Interlocked.Increment(ref received) > 1) return;
+                context.Cancel = true;
+                Dispatcher.UIThread.Post(() => _ = ShutdownDesktopAsync(), DispatcherPriority.Send);
+            }));
+        }
+    }
+
+    /// <summary>macOS hands over files ("Open with", drop on the icon) and Dock clicks as events, not as a new launch.</summary>
+    private void WatchActivation(MainWindow window, MainWindowViewModel vm)
+    {
+        if (this.TryGetFeature<IActivatableLifetime>() is not { } activation) return;
+        activation.Activated += (_, e) =>
+        {
+            if (e.Kind == ActivationKind.Reopen) ShowWindow(window);
+            if (e is not FileActivatedEventArgs { Files: { } files }) return;
+            ShowWindow(window);
+            OpenFiles(vm, files.Select(file => file.TryGetLocalPath()).OfType<string>().ToArray());
+        };
     }
 
     private static void ApplyFlowDirection(Control control) =>
@@ -110,6 +179,7 @@ public partial class App : Application
     /// <summary>Texts the Fluent theme reads from resources: the text box context menu and the managed file dialogs.</summary>
     private void ApplyThemeStrings()
     {
+        if (applicationAbout is not null) applicationAbout.Header = Strings.AboutTitle;
         Resources["StringTextFlyoutCutText"] = Strings.ContextCut;
         Resources["StringTextFlyoutCopyText"] = Strings.ContextCopy;
         Resources["StringTextFlyoutPasteText"] = Strings.ContextPaste;
@@ -225,6 +295,7 @@ public partial class App : Application
         }
     }
 
+    /// <summary>The system closes the application: shutdown, sign-out, or Quit in the menu of macOS.</summary>
     private void OnDesktopShutdownRequested(object? sender, ShutdownRequestedEventArgs e)
     {
         if (DesktopShutdownAllowed)
@@ -232,8 +303,16 @@ public partial class App : Application
             return;
         }
 
-        e.Cancel = true;
-        _ = ShutdownDesktopAsync();
+        // Cancelling would keep the computer from shutting down or the user from signing out, and the system ends
+        // the process soon after this returns: save, tell the trackers for as long as allowed, save again, leave.
+        if (desktopViewModel is { } vm)
+        {
+            vm.SaveBeforeExit();
+            vm.IsShuttingDown = true;
+            vm.StopAllNow(SystemShutdownLimit);
+            vm.SaveBeforeExit();
+        }
+        DesktopShutdownAllowed = true;
     }
 
     internal Task ShutdownDesktopAsync()
@@ -258,8 +337,7 @@ public partial class App : Application
         {
             // Save first: if the system ends the process while the stop announces are still in flight,
             // the counters reached so far are already on disk.
-            try { vm.SaveSession(); }
-            catch (Exception) { }
+            vm.SaveBeforeExit();
             vm.IsShuttingDown = true;
             (window.Content as MainView)?.CancelCloseDialog();
             await vm.StopAllAsync();
@@ -275,6 +353,19 @@ public partial class App : Application
             ShowWindow(window);
             NotificationHub.Show(Strings.QuitFailedTitle, ex.Message, error: true);
         }
+    }
+
+    /// <summary>macOS shows this menu under the application's name, and Avalonia's own About when none is given.</summary>
+    private void SetupApplicationMenu()
+    {
+        if (!OperatingSystem.IsMacOS() || desktopViewModel is not { } vm) return;
+        applicationAbout = new NativeMenuItem(Strings.AboutTitle);
+        applicationAbout.Click += (_, _) =>
+        {
+            if (mainWindow is { } window) ShowWindow(window);
+            vm.ShowAboutCommand.Execute(null);
+        };
+        NativeMenu.SetMenu(this, [applicationAbout]);
     }
 
     private void SetupTray(MainWindow window, MainWindowViewModel vm)
@@ -306,10 +397,11 @@ public partial class App : Application
         menu.Items.Add(new NativeMenuItemSeparator());
         menu.Items.Add(trayExit);
 
+        // The tooltip comes first: macOS creates the status item with the icon and refuses an item without a text.
         trayIcon = new TrayIcon();
+        UpdateTrayTooltip(vm);
         trayIcon.Icon = icon;
         LocalizeTrayMenu();
-        UpdateTrayTooltip(vm);
         vm.PropertyChanged += (_, e) =>
         {
             if (e.PropertyName == nameof(MainWindowViewModel.HasActiveSessions)) UpdateTrayTooltip(vm);
@@ -362,7 +454,7 @@ public partial class App : Application
         }
     }
 
-    private void ShowWindow(Window window)
+    private void ShowWindow(MainWindow window)
     {
         if (DesktopShutdownAllowed)
         {
@@ -370,7 +462,7 @@ public partial class App : Application
         }
 
         window.Show();
-        if (window.WindowState == WindowState.Minimized) window.WindowState = WindowState.Normal;
+        window.RestoreFromMinimized();
         window.Activate();
     }
 }

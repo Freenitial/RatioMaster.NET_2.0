@@ -1,6 +1,5 @@
 namespace RatioMaster.BitTorrent;
 
-using System;
 using System.Security.Cryptography;
 
 /// <summary>BEP 52 Merkle reduction of piece-layer hashes, including zero-hash subtree padding.</summary>

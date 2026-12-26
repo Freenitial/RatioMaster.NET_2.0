@@ -1,12 +1,7 @@
 namespace RatioMaster.Services;
 
-using System;
-using System.IO;
 using System.Net;
-using System.Net.Http;
 using System.Text.Json;
-using System.Threading;
-using System.Threading.Tasks;
 using RatioMaster.Localization;
 
 /// <summary>Checks public releases only when the user requests it.</summary>
@@ -14,6 +9,7 @@ internal static class UpdateChecker
 {
     internal const string ReleasesUrl = "https://github.com/Freenitial/RatioMaster.NET_2.0/releases";
     private const string Endpoint = "https://api.github.com/repos/Freenitial/RatioMaster.NET_2.0/releases/latest";
+    private const int MaximumResponseBytes = 1024 * 1024;
     private static readonly HttpClient Client = new(new HttpClientHandler { AutomaticDecompression = DecompressionMethods.All })
     {
         Timeout = TimeSpan.FromSeconds(10),
@@ -30,15 +26,9 @@ internal static class UpdateChecker
             return new(() => Strings.UpdateRateLimited, null);
         response.EnsureSuccessStatusCode();
         using Stream source = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-        using MemoryStream body = new();
-        byte[] buffer = new byte[8192];
-        int count;
-        while ((count = await source.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) > 0)
-        {
-            if (body.Length + count > 1024 * 1024) throw new IOException(Strings.UpdateResponseTooLarge);
-            body.Write(buffer, 0, count);
-        }
-        return Parse(body.ToArray(), currentVersion);
+        byte[] body = await source.ReadToEndAsync(MaximumResponseBytes, cancellationToken).ConfigureAwait(false)
+            ?? throw new IOException(Strings.UpdateResponseTooLarge);
+        return Parse(body, currentVersion);
     }
 
     internal static UpdateResult Parse(ReadOnlyMemory<byte> json, string currentVersion)

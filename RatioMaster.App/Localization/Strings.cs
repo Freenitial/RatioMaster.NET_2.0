@@ -1,7 +1,5 @@
 namespace RatioMaster.Localization;
 
-using System;
-using System.Collections.Generic;
 using System.Globalization;
 using System.Runtime.CompilerServices;
 
@@ -40,5 +38,4 @@ public static partial class Strings
 
     private static string F1(string english, object? first, [CallerMemberName] string key = "") => Format(english, [first], key);
     private static string F2(string english, object? first, object? second, [CallerMemberName] string key = "") => Format(english, [first, second], key);
-    private static string F3(string english, object? first, object? second, object? third, [CallerMemberName] string key = "") => Format(english, [first, second, third], key);
 }

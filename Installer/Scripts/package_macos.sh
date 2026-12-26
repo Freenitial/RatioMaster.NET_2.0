@@ -137,6 +137,8 @@ for localization in en ar bg ca cs da de el es et fa fi fr he hi hr hu id it ja 
     localizations="$localizations<string>$localization</string>"
 done
 plutil -insert CFBundleLocalizations -xml "<array>$localizations</array>" "$plist"
+# "Open with" and dropping a .torrent on the icon; other applications keep their place as the default one.
+plutil -insert CFBundleDocumentTypes -xml '<array><dict><key>CFBundleTypeName</key><string>BitTorrent Document</string><key>CFBundleTypeRole</key><string>Viewer</string><key>LSHandlerRank</key><string>Alternate</string><key>CFBundleTypeExtensions</key><array><string>torrent</string></array></dict></array>' "$plist"
 plutil -lint "$plist"
 
 for library in "$macos_directory/"*.dylib; do

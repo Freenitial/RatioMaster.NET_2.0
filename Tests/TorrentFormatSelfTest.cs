@@ -1,11 +1,8 @@
 #if DEBUG
 namespace RatioMaster;
 
-using System;
-using System.Collections.Generic;
 using System.Globalization;
-using System.IO;
-using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using RatioMaster.BitTorrent;
@@ -38,19 +35,19 @@ internal static class TorrentFormatSelfTest
         }
 
         Check("known v1/v2/hybrid info hashes", KnownHashes);
-        Check("exact info slice and immutable hash snapshots", ExactInfoBytes);
+        Check("hashes of the exact info slice", ExactInfoBytes);
         Check("UTF-8 names and byte-ordered file trees", UnicodeNames);
         Check("v1 multi-file layout and empty files", V1Layouts);
         Check("v2 multi-file piece alignment and empty files", V2Layouts);
         Check("hybrid alignment, padding and matching file order", HybridLayouts);
         Check("BEP 52 Merkle padding at three piece sizes", MerkleLayers);
         Check("piece layer shape, missing roots and root mismatches", MalformedLayers);
-        Check("strict canonical bencoding and typed fields", MalformedBencoding);
+        Check("malformed bencoding and what real clients tolerate in it", MalformedBencoding);
         Check("size ranges and exact v1 pieces count", MalformedSizes);
         Check("file trees and path conflicts", MalformedPaths);
         Check("malformed v1/v2 hybrid descriptions cannot fall back", MalformedHybrids);
         Check("every prefix of valid metainfo is rejected", TruncatedInput);
-        Check("stream ownership, short reads and atomic reload", StreamsAndReload);
+        Check("file sharing, exact metadata and size limit", FilesAndLimits);
         Check("trackerless metainfo and announce-list fallback", AnnounceMetadata);
         Check("bounded nesting, nodes, paths and input bytes", ResourceLimits);
         return passed;
@@ -90,15 +87,9 @@ internal static class TorrentFormatSelfTest
         Torrent torrent = Parse(metainfo);
         byte[] expected = SHA1.HashData(info);
         Require(torrent.InfoHash.AsSpan().SequenceEqual(expected));
-        torrent.Info["name"] = new ValueString("mutated");
-        torrent.Info["pieces"] = new ValueString("mutated");
-        byte[] returned = torrent.InfoHash;
-        returned[0] ^= 255;
-        Require(torrent.InfoHash.AsSpan().SequenceEqual(expected));
         Require(torrent.FullInfoHash.AsSpan().SequenceEqual(expected) && torrent.Name == "test");
 
         Torrent v2 = Parse(Wrap(V2(TestTree())));
-        v2.FullInfoHash[0] ^= 255;
         EqualHash(v2.FullInfoHash, V2Hash);
         Require(v2.InfoHash.Length == 20);
     }
@@ -112,9 +103,19 @@ internal static class TorrentFormatSelfTest
         Torrent hybrid = Parse(Wrap(V2(tree, 16384,
             ("files", List(FileEntry(0, "z"), FileEntry(3, "é"))), ("pieces", Bytes(new byte[20])))));
         Require(hybrid.IsHybrid && hybrid.TotalLength == 3);
-        Reject(Wrap(Dict(("length", Number(0)), ("name", Bytes([0xC0, 0xAF])),
-            ("piece length", Number(16384)), ("pieces", Bytes([])))));
-        Reject(Wrap(V2(Dict(("\u00FF", Leaf(0))))));
+
+        // Older tools wrote names in their own encoding, sometimes beside a UTF-8 copy; some torrents have no name at all.
+        byte[] Named(params (string Key, byte[] Value)[] names) => Wrap(Dict(
+            [("length", Number(0)), ("piece length", Number(16384)), ("pieces", Bytes([])), .. names]));
+        Require(Parse(Named(("name", Bytes([0xC9, 0x74, 0xE9])))).Name == "Été");
+        Require(Parse(Named(("name", Bytes([0xC9, 0x74, 0xE9])), ("name.utf-8", Text("Été 😀")))).Name == "Été 😀");
+        Require(Parse(Named(("name", Text("a\r\nb/c")))).Name == "ab/c");
+        Torrent unnamed = Parse(Named(("name", Number(1))));
+        Require(unnamed.Name == Convert.ToHexStringLower(unnamed.InfoHash));
+        Require(Parse(Wrap(V1(0, [], name: new string('a', 4097)))).Name.Length == 256);
+        Require(Parse(Wrap(V1(0, [], name: "a" + string.Concat(Enumerable.Repeat("😀", 200))))).Name is { Length: 256 } whole && !whole.Contains('\uFFFD') && char.IsLowSurrogate(whole[254]));
+        Require(Parse(Wrap(V1(0, [], name: string.Concat(Enumerable.Repeat("😀", 200))))).Name is { Length: 255 } cut && char.IsLowSurrogate(cut[253]) && cut[254] == '…');
+        Require(Parse(Wrap(V2(Dict(("\u00FF", Leaf(0)))))).PieceCount == 0);
     }
 
     private static void V1Layouts()
@@ -179,7 +180,7 @@ internal static class TorrentFormatSelfTest
             byte[] layer = Hex(vector.Layer);
             byte[] tree = Dict(("test", Leaf(vector.Blocks * 16384, root)));
             Torrent torrent = Parse(Wrap(V2(tree, vector.PieceLength), Layers(root, layer)));
-            Require(torrent.TotalLength == (ulong)vector.Blocks * 16384 && torrent.PieceCount == 3);
+            Require(torrent.TotalLength == vector.Blocks * 16384L && torrent.PieceCount == 3);
             byte[] hybrid = V2(tree, vector.PieceLength,
                 ("length", Number(vector.Blocks * 16384)), ("pieces", Bytes(new byte[60])));
             Require(Parse(Wrap(hybrid, Layers(root, layer))).IsHybrid);
@@ -200,7 +201,7 @@ internal static class TorrentFormatSelfTest
         byte[] root = Hex(vector.Root);
         byte[] layer = Hex(vector.Layer);
         byte[] info = V2(Dict(("test", Leaf(vector.Blocks * 16384, root))), vector.PieceLength);
-        Reject(Wrap(info));
+        Require(Parse(Wrap(info)).PieceCount == 3);
         Reject(Wrap(info, Dict()));
         Reject(Wrap(info, List()));
         Reject(Wrap(info, Layers(root, layer[..^1])));
@@ -236,18 +237,27 @@ internal static class TorrentFormatSelfTest
 
         foreach (string malformedValue in new[]
         {
-            "i01e", "i-0e", "i+1e", "ie", "i-e", "i--1e", "i 1e", "i1.0e",
-            "i9223372036854775808e", "i-9223372036854775809e", "i11111111111111111111111111111e",
-            "01:x", "-1:", ":", "1x:x", "2:x", "x", "d1:bi0e1:ai0ee", "d1:ai0e1:ai1ee",
+            "i+1e", "ie", "i-e", "i--1e", "i1-e", "i 1e", "i1.0e", "-1:", ":", "1x:x", "2:x", "x",
         })
         {
             Reject(Dict(("extra", Raw(malformedValue)), ("info", V1(3, Hex(AbcSha1)))));
         }
 
-        Reject(Join(Wrap(V1(3, Hex(AbcSha1))), Raw("e")));
-        Reject(Dict(("info", V1(3, Hex(AbcSha1))), ("info", V1(3, Hex(AbcSha1)))));
-        Reject(Wrap(Dict(("length", Number(0)), ("name", Number(1)),
-            ("piece length", Number(16384)), ("pieces", Bytes([])))));
+        foreach (string tolerated in new[]
+        {
+            "i01e", "i-0e", "i9223372036854775808e", "i11111111111111111111111111111e", "01:x", "d1:bi0e1:ai0ee", "d1:ai0e1:ai1ee",
+        })
+        {
+            EqualHash(Parse(Dict(("extra", Raw(tolerated)), ("info", V1(3, Hex(AbcSha1))))).InfoHash, V1Hash);
+        }
+
+        EqualHash(Parse(Join(Wrap(V1(3, Hex(AbcSha1))), Raw("\r\n"))).InfoHash, V1Hash);
+        EqualHash(Parse(Join(Raw("d4:info"), V1(3, Hex(AbcSha1)), Raw("4:info"), V1(0, []), Raw("8:announce1:xe"))).InfoHash, V1Hash);
+
+        // Unsorted keys inside info: the hash is that of the bytes as they are, not of a corrected order.
+        byte[] unsorted = Join(Raw("d6:pieces20:"), Hex(AbcSha1), Raw("12:piece lengthi16384e4:name4:test6:lengthi3ee"));
+        Require(Parse(Wrap(unsorted)).InfoHash.AsSpan().SequenceEqual(SHA1.HashData(unsorted)));
+        Reject(Wrap(Dict(("length", Raw("i9223372036854775808e")), ("name", Text("test")), ("piece length", Number(16384)), ("pieces", Bytes([])))));
     }
 
     private static void MalformedSizes()
@@ -271,7 +281,7 @@ internal static class TorrentFormatSelfTest
 
         Reject(Wrap(V2(Dict(("a", Leaf(long.MaxValue)), ("b", Leaf(1))), 1L << 62)));
         Reject(Wrap(V2(Dict(("a", Leaf(-1))))));
-        Require(Parse(Wrap(V1(long.MaxValue, new byte[20], long.MaxValue))).TotalLength == (ulong)long.MaxValue);
+        Require(Parse(Wrap(V1(long.MaxValue, new byte[20], long.MaxValue))).TotalLength == long.MaxValue);
         Require(Parse(Wrap(V1(2, new byte[40], 1))).PieceCount == 2);
     }
 
@@ -283,23 +293,30 @@ internal static class TorrentFormatSelfTest
         Reject(Wrap(V2(Dict(("test", Number(3))))));
         Reject(Wrap(V2(Dict(("test", Dict(("", List())))))));
         Reject(Wrap(V2(Dict(("test", Dict(("", Dict(("length", Number(1))))))))));
-        Reject(Wrap(V2(Dict(("test", Leaf(0, Hex(AbcSha256)))))));
+        Require(Parse(Wrap(V2(Dict(("test", Leaf(0, Hex(AbcSha256))))))).PieceCount == 0);
         Reject(Wrap(V2(Dict(("test", Leaf(1, new byte[31]))))));
         byte[] both = Dict(("", Dict(("length", Number(0)))), ("child", Leaf(0)));
         Reject(Wrap(V2(Dict(("test", both)))));
-        foreach (string path in new[] { "", ".", "..", "a/b", "a\\b", "a\0b" })
+        Reject(Wrap(V2(Dict(("", Leaf(0))))));
+        Reject(Wrap(V1Files(List(Number(0)), [])));
+
+        // Paths are never written to disk here, so only their sizes matter: repeated, conflicting, relative or missing ones load.
+        foreach (byte[] files in new[]
         {
-            Reject(Wrap(V2(Dict((path, Leaf(0))))));
-            Reject(Wrap(V1(0, [], name: path)));
+            List(FileEntry(1, "same"), FileEntry(2, "same")), List(FileEntry(1, "a"), FileEntry(0, "a-"), FileEntry(2, "a/b")),
+            List(Dict(("length", Number(3)), ("path", List()))), List(FileEntry(3, "../a")), List(Dict(("length", Number(3)))),
+        })
+        {
+            Require(Parse(Wrap(V1Files(files, new byte[20]))).TotalLength == 3);
         }
 
-        Reject(Wrap(V1Files(List(FileEntry(0, "same"), FileEntry(0, "same")), [])));
-        Reject(Wrap(V1Files(List(FileEntry(0, "a"), FileEntry(0, "a-"), FileEntry(0, "a/b")), [])));
-        Reject(Wrap(V1Files(List(Dict(("length", Number(0)), ("path", List()))), [])));
-        Reject(Wrap(V1Files(List(FileEntry(0, "../a")), [])));
-        Reject(Wrap(V1Files(List(Number(0)), [])));
-        Reject(Wrap(V2(Dict(("test", Dict(("", Dict(("attr", Text("l")),
-            ("length", Number(0)), ("symlink path", List(Text("target")))))))))));
+        // A symbolic link takes no room in the pieces, even when it declares the size of its target.
+        byte[] link = Dict(("attr", Text("l")), ("length", Number(500)), ("path", List(Text("link"))), ("symlink path", List(Text("a"))));
+        Require(Parse(Wrap(V1Files(List(FileEntry(3, "a"), link), new byte[20]))).TotalLength == 3);
+        byte[] linkLeaf = Dict(("", Dict(("attr", Text("l")), ("symlink path", List(Text("a"))))));
+        Require(Parse(Wrap(V2(Dict(("a", Leaf(3)), ("link", linkLeaf))))).TotalLength == 3);
+        Require(Parse(Wrap(V2(Dict(("a", Leaf(3)), ("link", linkLeaf)), 16384,
+            ("files", List(FileEntry(3, "a"), link)), ("pieces", Bytes(new byte[20]))))).IsHybrid);
     }
 
     private static void MalformedHybrids()
@@ -316,7 +333,7 @@ internal static class TorrentFormatSelfTest
             ("piece length", Number(16384)), ("pieces", Bytes(new byte[20])))));
         Reject(Wrap(Dict(("length", Number(3)), ("meta version", Number(2)), ("name", Text("test")),
             ("piece length", Number(16384)), ("pieces", Bytes(new byte[20])))));
-        Reject(Wrap(V1(3, new byte[20]), Dict()));
+        Require(!Parse(Wrap(V1(3, new byte[20]), Dict())).IsV2);
         byte[] tree = Dict(("a", Leaf(1)), ("b", Leaf(2)));
         foreach (byte[] files in new[]
         {
@@ -350,46 +367,28 @@ internal static class TorrentFormatSelfTest
         }
     }
 
-    private static void StreamsAndReload()
+    private static void FilesAndLimits()
     {
-        byte[] valid = Wrap(V1(3, Hex(AbcSha1)));
-        using TestStream chunked = new(valid, 1);
-        Torrent torrent = new(chunked);
-        Require(!chunked.Disposed && chunked.BytesRead == valid.Length);
-        EqualHash(torrent.InfoHash, V1Hash);
-        using MemoryStream positioned = new(Join([9, 8, 7], valid));
-        positioned.Position = 3;
-        EqualHash(new Torrent(positioned).InfoHash, V1Hash);
-        Require(positioned.CanRead);
-        using TestStream broken = new([], fail: true);
-        Require(!torrent.OpenTorrent(broken) && !broken.Disposed);
-        EqualHash(torrent.InfoHash, V1Hash);
-        bool threw = false;
+        string path = Path.GetTempFileName();
         try
         {
-            _ = new Torrent(broken);
-        }
-        catch (IOException)
-        {
-            threw = true;
-        }
+            byte[] valid = Wrap(V1(3, Hex(AbcSha1)));
+            File.WriteAllBytes(path, valid);
+            using (new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite))
+                Require(Torrent.ReadFile(path).SequenceEqual(valid), "A file another program keeps open must still be readable.");
+            Torrent torrent = Torrent.Parse(valid);
+            EqualHash(torrent.InfoHash, V1Hash);
+            Require(torrent.InfoBytes.Span.SequenceEqual(V1(3, Hex(AbcSha1))), "The served metadata must be the info dictionary exactly as written.");
 
-        Require(threw);
-        using TestStream malformed = new(valid[..^1], 2);
-        try
-        {
-            torrent.OpenTorrent(malformed);
-            throw new InvalidOperationException("Malformed reload was accepted.");
+            // Any file can be picked: a huge one is refused before it is read.
+            using (FileStream file = new(path, FileMode.Create)) file.SetLength((long)TorrentBencodeReader.MaxMetainfoBytes + 1);
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            bool refused = false;
+            try { Torrent.ReadFile(path); }
+            catch (TorrentException) { refused = true; }
+            Require(refused && GC.GetAllocatedBytesForCurrentThread() - before < 1 << 20, "An oversized file must be refused without loading it.");
         }
-        catch (TorrentException)
-        {
-            Require(!malformed.Disposed);
-        }
-
-        EqualHash(torrent.InfoHash, V1Hash);
-        using MemoryStream v2 = new(Wrap(V2(TestTree())));
-        Require(torrent.OpenTorrent(v2) && torrent.IsV2 && !torrent.IsHybrid);
-        EqualHash(torrent.FullInfoHash, V2Hash);
+        finally { File.Delete(path); }
     }
 
     private static void AnnounceMetadata()
@@ -398,9 +397,14 @@ internal static class TorrentFormatSelfTest
         Require(Parse(Dict(("info", info))).Announce == string.Empty);
         byte[] tiers = List(List(Text("https://first.invalid/a")), List(Text("udp://second.invalid:80")));
         Require(Parse(Dict(("announce-list", tiers), ("info", info))).Announce == "https://first.invalid/a");
-        Reject(Dict(("announce", Number(1)), ("info", info)));
-        Reject(Dict(("announce-list", List(Text("https://invalid.invalid"))), ("info", info)));
-        Reject(Dict(("announce-list", List(List(Number(1)))), ("info", info)));
+
+        // The first tracker that can be contacted wins over a WebTorrent one; odd lists never prevent loading.
+        byte[] mixed = List(List(), List(Text("")), Number(1), List(Number(1)), List(Text("wss://web.invalid")), List(Text(" udp://plain.invalid:80\n")));
+        Require(Parse(Dict(("announce", Text("wss://web.invalid/a")), ("announce-list", mixed), ("info", info))).Announce == "udp://plain.invalid:80");
+        Require(Parse(Dict(("announce", Number(1)), ("announce-list", List(Text("https://flat.invalid"))), ("info", info))).Announce == "https://flat.invalid");
+        Require(Parse(Dict(("announce", Text("wss://web.invalid/a")), ("info", info))).Announce == "wss://web.invalid/a");
+        byte[] privateInfo = Dict(("length", Number(0)), ("name", Text("p")), ("piece length", Number(16384)), ("pieces", Bytes([])), ("private", Number(1)));
+        Require(Parse(Wrap(privateInfo)).IsPrivate && !Parse(Wrap(info)).IsPrivate);
     }
 
     private static void ResourceLimits()
@@ -409,18 +413,10 @@ internal static class TorrentFormatSelfTest
             + new string('e', TorrentBencodeReader.MaxDepth + 2)));
         Reject(Raw("l" + string.Concat(Enumerable.Repeat("0:", TorrentBencodeReader.MaxNodes)) + "e"));
         Reject(Raw("d1:a67108865:"));
-        Reject(Wrap(V1(0, [], name: new string('a', 4097))));
-        Reject(Dict((new string('a', 4097), Number(0)), ("info", V1(0, []))));
-        using TestStream oversized = new([], syntheticLength: (long)TorrentBencodeReader.MaxMetainfoBytes + 1);
-        try
-        {
-            _ = new Torrent(oversized);
-            throw new InvalidOperationException("Oversized stream was accepted.");
-        }
-        catch (TorrentException)
-        {
-            Require(oversized.BytesRead == (long)TorrentBencodeReader.MaxMetainfoBytes + 1 && !oversized.Disposed);
-        }
+
+        // A torrent of 200,000 files is unusual but real: it must load without keeping its file list.
+        byte[] many = V1Files(Join(Raw("l"), Join(Enumerable.Repeat(FileEntry(1, "folder/file"), 200000).ToArray()), Raw("e")), new byte[20 * 13]);
+        Require(Parse(Wrap(many)).TotalLength == 200000);
     }
 
     private static byte[] V1(long length, byte[] pieces, long pieceLength = 16384, string name = "test") =>
@@ -498,11 +494,7 @@ internal static class TorrentFormatSelfTest
         return stream.ToArray();
     }
 
-    private static Torrent Parse(byte[] bytes)
-    {
-        using MemoryStream stream = new(bytes);
-        return new Torrent(stream);
-    }
+    private static Torrent Parse(byte[] bytes) => Torrent.Parse(bytes);
 
     private static void Reject(byte[] bytes)
     {
@@ -520,57 +512,9 @@ internal static class TorrentFormatSelfTest
 
     private static void EqualHash(byte[] actual, string expected) => Require(actual.AsSpan().SequenceEqual(Hex(expected)));
 
-    private static void Require(bool condition)
+    private static void Require(bool condition, [CallerArgumentExpression(nameof(condition))] string message = "")
     {
-        if (!condition)
-        {
-            throw new InvalidOperationException("Torrent format assertion failed.");
-        }
-    }
-
-    private sealed class TestStream(byte[] data, int maxChunk = int.MaxValue, bool fail = false,
-        long syntheticLength = 0) : Stream
-    {
-        internal long BytesRead { get; private set; }
-        internal bool Disposed { get; private set; }
-        public override bool CanRead => !Disposed;
-        public override bool CanSeek => false;
-        public override bool CanWrite => false;
-        public override long Length => throw new NotSupportedException();
-        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
-
-        public override int Read(byte[] buffer, int offset, int count)
-        {
-            if (fail)
-            {
-                throw new IOException("Test I/O failure.");
-            }
-
-            long available = (syntheticLength == 0 ? data.LongLength : syntheticLength) - BytesRead;
-            int length = (int)Math.Min(available, Math.Min(count, maxChunk));
-            if (syntheticLength == 0)
-            {
-                Array.Copy(data, (int)BytesRead, buffer, offset, length);
-            }
-            else
-            {
-                Array.Clear(buffer, offset, length);
-            }
-
-            BytesRead += length;
-            return length;
-        }
-
-        protected override void Dispose(bool disposing)
-        {
-            Disposed = true;
-            base.Dispose(disposing);
-        }
-
-        public override void Flush() => throw new NotSupportedException();
-        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
-        public override void SetLength(long value) => throw new NotSupportedException();
-        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        if (!condition) throw new InvalidOperationException(message);
     }
 }
 #endif

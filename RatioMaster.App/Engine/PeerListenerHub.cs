@@ -1,16 +1,8 @@
 namespace RatioMaster.Engine;
 
-using System;
-using System.Buffers.Binary;
-using System.Collections.Generic;
-using System.IO;
-using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
-using System.Threading;
-using System.Threading.Tasks;
-using RatioMaster.Models;
 
 internal enum ListenerState
 {
@@ -31,17 +23,18 @@ internal sealed class PeerListenerHub
 {
     private const int MaximumConnections = 64;
     private const int MaximumConnectionsPerTorrent = 8;
-
-    /// <summary>Extension messages read in full: handshakes and metadata requests are small; anything larger is skipped.</summary>
-    private const int MaximumExtensionBytes = 1 << 16;
     private static readonly TimeSpan BindRetry = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan HandshakeTimeout = TimeSpan.FromSeconds(10);
 
-    /// <summary>How long the accept thread waits for a peer before checking whether the listener stopped.</summary>
-    private static readonly TimeSpan AcceptPoll = TimeSpan.FromMilliseconds(500);
+    /// <summary>
+    /// How long the accept thread waits for a peer before checking whether the listener stopped. Closing the socket
+    /// ends the wait at once, except on macOS where closing waits for it instead.
+    /// </summary>
+    private static readonly TimeSpan AcceptPoll = TimeSpan.FromMilliseconds(OperatingSystem.IsMacOS() ? 100 : 500);
 
-    /// <summary>A peer that sends nothing, or stops reading what is sent, for this long is dropped.</summary>
-    private static readonly TimeSpan IdleTimeout = TimeSpan.FromMinutes(6);
+    /// <summary>What a peer still sends after our last word is read for this long, so that word reaches it.</summary>
+    private static readonly TimeSpan CloseTimeout = TimeSpan.FromSeconds(2);
+    private const int MaximumBytesAtClose = 1 << 16;
     private readonly object sync = new();
     private readonly Dictionary<int, PortListener> ports = [];
     private readonly SemaphoreSlim connectionSlots = new(MaximumConnections, MaximumConnections);
@@ -109,7 +102,7 @@ internal sealed class PeerListenerHub
 
     private void Remove(Registration registration)
     {
-        IReadOnlyList<(Registration Waiting, ListenerState State, string Detail)> promoted;
+        List<(Registration Waiting, ListenerState State, string Detail)> promoted;
         lock (sync)
         {
             if (!ports.TryGetValue(registration.Port, out PortListener? listener)) return;
@@ -198,7 +191,7 @@ internal sealed class PeerListenerHub
         }
 
         /// <summary>Removes a session; a tab that waited behind it as a duplicate takes over its info-hashes.</summary>
-        internal IReadOnlyList<(Registration, ListenerState, string)> Remove(Registration registration, out int remaining)
+        internal List<(Registration, ListenerState, string)> Remove(Registration registration, out int remaining)
         {
             List<(Registration, ListenerState, string)> promoted = [];
             lock (gate)
@@ -408,7 +401,8 @@ internal sealed class PeerListenerHub
                     (usedHash, encrypted) = (negotiated.InfoHash, negotiated.Encrypted);
                 }
 
-                byte[] request = new byte[68];
+                // The info-hash is enough to answer: real clients do so before the peer ID, which port checkers never send.
+                byte[] request = new byte[48];
                 await transport.ReadExactlyAsync(request, setup).ConfigureAwait(false);
                 if (!PeerWire.IsPlaintextHandshake(request)) return;
                 if (usedHash is not null && !request.AsSpan(28, 20).SequenceEqual(usedHash)) return;
@@ -418,208 +412,34 @@ internal sealed class PeerListenerHub
                 IPEndPoint? remote = client.RemoteEndPoint as IPEndPoint;
                 if (remote is { Address.IsIPv4MappedToIPv6: true }) remote = new IPEndPoint(remote.Address.MapToIPv4(), remote.Port);
                 using CancellationTokenSource session = CancellationTokenSource.CreateLinkedTokenSource(listenerToken, owner.Token);
-                await new PeerConversation(transport, owner.Torrent, request, remote, encrypted).RunAsync(session.Token).ConfigureAwait(false);
+                await new PeerConversation(transport, owner.Torrent, request, remote, encrypted).RunAsync(setup, session.Token).ConfigureAwait(false);
             }
             catch (Exception error) when (error is IOException or SocketException or OperationCanceledException or ObjectDisposedException) { }
             finally
             {
                 owner?.LeaveConnection();
-                try { client.Shutdown(SocketShutdown.Both); }
-                catch (Exception error) when (error is SocketException or ObjectDisposedException) { }
-                client.Dispose();
+                await CloseAsync(client, listenerToken).ConfigureAwait(false);
                 hub.connectionSlots.Release();
             }
         }
-    }
 
-    /// <summary>One accepted peer after a valid handshake: answer like the emulated client, then stay choked.</summary>
-    private sealed class PeerConversation(PeerTransport transport, PeerTorrent torrent, byte[] request, IPEndPoint? remote, bool encrypted)
-    {
-        private readonly SemaphoreSlim writing = new(1, 1);
-        private readonly byte[] scratch = new byte[16384];
-        private long lastSent = Environment.TickCount64;
-
-        internal async Task RunAsync(CancellationToken ct)
+        /// <summary>
+        /// Ends the connection in order. Closing a socket that still holds unread bytes resets it, and a reset can
+        /// destroy the answer on its way to the peer.
+        /// </summary>
+        private static async Task CloseAsync(Socket client, CancellationToken listenerToken)
         {
-            NegotiatedWire wire = new(torrent, request);
-            using CancellationTokenSource idle = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            idle.CancelAfter(IdleTimeout);
-            await SendAsync(PeerWire.Handshake(wire.Reserved, request.AsSpan(28, 20), torrent.PeerId), idle.Token).ConfigureAwait(false);
-            string address = remote?.ToString() ?? "?";
-            torrent.Log?.Invoke(encrypted ? Localization.Strings.PeerHandshakeAnsweredEncrypted(address) : Localization.Strings.PeerHandshakeAnswered(address));
-            if (!torrent.Realistic) return;
-
-            // The order libtorrent and Transmission follow: extension handshake, availability, then the DHT port.
-            double progress = Math.Clamp(torrent.Progress(), 0, 1);
-            int owned = PeerWire.OwnedPieces(torrent.PieceCount, progress);
-            bool seeding = torrent.PieceCount > 0 ? owned == torrent.PieceCount : progress >= 1;
-            if (wire.Extensions && remote is not null)
-                await SendAsync(PeerWire.ExtensionMessage(0, PeerWire.ExtensionHandshake(torrent, remote.Address, seeding)), idle.Token).ConfigureAwait(false);
-            if (torrent.PieceCount > 0 && Availability(wire, owned) is { } availability)
-                await SendAsync(availability, idle.Token).ConfigureAwait(false);
-            if (wire.Dht) await SendAsync(PeerWire.DhtPort(torrent.AdvertisedPort), idle.Token).ConfigureAwait(false);
-
-            Task keepAlive = KeepAliveAsync(idle);
-            try { await ConverseAsync(wire, seeding, idle).ConfigureAwait(false); }
-            finally
-            {
-                idle.Cancel();
-                await keepAlive.ConfigureAwait(false);
-            }
-        }
-
-        /// <summary>libtorrent write_bitfield: HaveAll or HaveNone with the fast extension, nothing for no piece without it.</summary>
-        private byte[]? Availability(NegotiatedWire wire, int owned)
-        {
-            int count = torrent.PieceCount;
-            if (owned == 0) return wire.Fast ? PeerWire.Message(PeerWire.HaveNone) : null;
-            if (owned == count && wire.Fast) return PeerWire.Message(PeerWire.HaveAll);
-            byte[] message = PeerWire.Allocate(PeerWire.Bitfield, PeerWire.BitfieldBytes(count));
-            if (owned == count) PeerWire.FillFullBitfield(message.AsSpan(5), count);
-            else PeerWire.FillBitfield(message.AsSpan(5), torrent.PieceOrder, owned);
-            return message;
-        }
-
-        private async Task ConverseAsync(NegotiatedWire wire, bool seeding, CancellationTokenSource idle)
-        {
-            CancellationToken ct = idle.Token;
-            byte ownMetadataId = PeerWire.MetadataExtensionId(wire.Style);
-            int peerMetadataId = 0;
-            int maximum = Math.Max(1 << 18, 1 + PeerWire.BitfieldBytes(torrent.PieceCount));
-            byte[] header = new byte[5];
-            while (true)
-            {
-                await transport.ReadExactlyAsync(header.AsMemory(0, 4), ct).ConfigureAwait(false);
-                idle.CancelAfter(IdleTimeout);
-                int length = BinaryPrimitives.ReadInt32BigEndian(header);
-                if (length == 0) continue;
-                if (length < 0 || length > maximum) return;
-                await transport.ReadExactlyAsync(header.AsMemory(4, 1), ct).ConfigureAwait(false);
-                int remaining = length - 1;
-                switch (header[4])
-                {
-                    case PeerWire.HaveAll when seeding:
-                        return; // two seeds have nothing to exchange; real clients close the connection.
-                    case PeerWire.Bitfield when seeding:
-                        if (await IsCompleteAsync(remaining, ct).ConfigureAwait(false)) return;
-                        break;
-                    case PeerWire.Request when wire.Fast && remaining == 12:
-                    {
-                        byte[] reject = PeerWire.Allocate(PeerWire.RejectRequest, 12);
-                        await transport.ReadExactlyAsync(reject.AsMemory(5), ct).ConfigureAwait(false);
-                        await SendAsync(reject, ct).ConfigureAwait(false);
-                        break;
-                    }
-                    case PeerWire.Extended when remaining >= 1:
-                    {
-                        await transport.ReadExactlyAsync(header.AsMemory(4, 1), ct).ConfigureAwait(false);
-                        int extension = header[4], size = remaining - 1;
-                        bool wanted = size <= MaximumExtensionBytes
-                            && (extension == 0 || extension == ownMetadataId && peerMetadataId > 0 && torrent.ServesMetadata);
-                        if (!wanted)
-                        {
-                            await SkipAsync(size, ct).ConfigureAwait(false);
-                            break;
-                        }
-                        byte[] body = new byte[size];
-                        await transport.ReadExactlyAsync(body, ct).ConfigureAwait(false);
-                        if (extension == 0) peerMetadataId = PeerWire.ReadExtensionId(body, "ut_metadata");
-                        else if (PeerWire.ReadMetadataRequest(body) is int piece)
-                            await SendAsync(PeerWire.MetadataAnswer(torrent, (byte)peerMetadataId, piece), ct).ConfigureAwait(false);
-                        break;
-                    }
-                    default:
-                        await SkipAsync(remaining, ct).ConfigureAwait(false);
-                        break;
-                }
-            }
-        }
-
-        /// <summary>Reads a bitfield without storing it and tells whether every piece is set.</summary>
-        private async Task<bool> IsCompleteAsync(int length, CancellationToken ct)
-        {
-            int count = torrent.PieceCount;
-            int expected = PeerWire.BitfieldBytes(count);
-            byte last = count % 8 == 0 ? (byte)255 : (byte)(255 << (8 - count % 8));
-            bool complete = count > 0 && length == expected;
-            for (int offset = 0; offset < length;)
-            {
-                int chunk = Math.Min(scratch.Length, length - offset);
-                await transport.ReadExactlyAsync(scratch.AsMemory(0, chunk), ct).ConfigureAwait(false);
-                for (int index = 0; complete && index < chunk; index++)
-                    complete = scratch[index] == (offset + index == expected - 1 ? last : (byte)255);
-                offset += chunk;
-            }
-            return complete;
-        }
-
-        private async Task SkipAsync(int length, CancellationToken ct)
-        {
-            for (int offset = 0; offset < length;)
-            {
-                int chunk = Math.Min(scratch.Length, length - offset);
-                await transport.ReadExactlyAsync(scratch.AsMemory(0, chunk), ct).ConfigureAwait(false);
-                offset += chunk;
-            }
-        }
-
-        /// <summary>Sends a keep-alive whenever nothing else went out for the client's interval; a failed write ends the conversation.</summary>
-        private async Task KeepAliveAsync(CancellationTokenSource idle)
-        {
-            long interval = torrent.Wire.KeepAliveSeconds * 1000L;
             try
             {
-                while (true)
-                {
-                    long due = interval - (Environment.TickCount64 - Volatile.Read(ref lastSent));
-                    if (due > 0) await Task.Delay(TimeSpan.FromMilliseconds(due), idle.Token).ConfigureAwait(false);
-                    else await SendAsync(PeerWire.KeepAlive(), idle.Token).ConfigureAwait(false);
-                }
+                client.Shutdown(SocketShutdown.Send);
+                using CancellationTokenSource closing = CancellationTokenSource.CreateLinkedTokenSource(listenerToken);
+                closing.CancelAfter(CloseTimeout);
+                byte[] rest = new byte[4096];
+                int total = 0, count;
+                while (total < MaximumBytesAtClose && (count = await client.ReceiveAsync(rest, closing.Token).ConfigureAwait(false)) > 0) total += count;
             }
-            catch (Exception error) when (error is IOException or SocketException or OperationCanceledException or ObjectDisposedException)
-            {
-                try { idle.Cancel(); }
-                catch (ObjectDisposedException) { }
-            }
+            catch (Exception error) when (error is SocketException or OperationCanceledException or ObjectDisposedException) { }
+            finally { client.Dispose(); }
         }
-
-        private async Task SendAsync(byte[] data, CancellationToken ct)
-        {
-            await writing.WaitAsync(ct).ConfigureAwait(false);
-            try
-            {
-                await transport.WriteAsync(data, ct).ConfigureAwait(false);
-                await transport.FlushAsync(ct).ConfigureAwait(false);
-                Volatile.Write(ref lastSent, Environment.TickCount64);
-            }
-            finally { writing.Release(); }
-        }
-    }
-
-    /// <summary>The flags both sides agreed on for one connection.</summary>
-    private readonly struct NegotiatedWire
-    {
-        internal NegotiatedWire(PeerTorrent torrent, byte[] request)
-        {
-            PeerWireDefinition wire = torrent.Wire;
-            byte[] reserved = wire.Reserved.ToArray();
-
-            // libtorrent offers the v2 upgrade to v1 connections of hybrid torrents only.
-            if (wire.HybridUpgradeBit && torrent.IsHybrid && torrent.InfoHashes.Count > 0
-                && request.AsSpan(28, 20).SequenceEqual(torrent.InfoHashes[0])) reserved[7] |= 0x10;
-            Reserved = reserved;
-            Style = wire.Style;
-            Extensions = wire.SupportsExtensions && (request[25] & 0x10) != 0;
-            Fast = wire.SupportsFast && (request[27] & 0x04) != 0;
-            Dht = wire.SupportsDht && (request[27] & 0x01) != 0;
-        }
-
-        internal byte[] Reserved { get; }
-        internal ExtensionHandshakeStyle Style { get; }
-        internal bool Extensions { get; }
-        internal bool Fast { get; }
-
-        /// <summary>Both sides run a DHT: libtorrent and Transmission then send their DHT port (BEP 5).</summary>
-        internal bool Dht { get; }
     }
 }

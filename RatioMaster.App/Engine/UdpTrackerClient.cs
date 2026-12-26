@@ -1,15 +1,10 @@
 namespace RatioMaster.Engine;
 
-using System;
 using System.Buffers.Binary;
-using System.Collections.Generic;
-using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
-using System.Threading;
-using System.Threading.Tasks;
 using RatioMaster.BitTorrent;
 using RatioMaster.Localization;
 
@@ -20,6 +15,7 @@ using RatioMaster.Localization;
 internal sealed class UdpTrackerClient
 {
     private const ulong ProtocolId = 0x41727101980;
+    private const int ConnectAction = 0, AnnounceAction = 1, ScrapeAction = 2, ErrorAction = 3;
     private const int MaxPacketBytes = 65507;
     private const int MaxRetryExponent = 3;
     private static readonly TimeSpan OperationTimeout = TimeSpan.FromMinutes(4);
@@ -45,23 +41,14 @@ internal sealed class UdpTrackerClient
         ArgumentOutOfRangeException.ThrowIfNegative(request.Downloaded);
         ArgumentOutOfRangeException.ThrowIfNegative(request.Left);
         ArgumentOutOfRangeException.ThrowIfNegative(request.Uploaded);
-        if (request.Event is < 0 or > 3)
-        {
-            throw new ArgumentOutOfRangeException(nameof(request.Event));
-        }
+        if (request.Event is < 0 or > 3) throw new ArgumentOutOfRangeException(nameof(request.Event));
 
-        if (request.NumWant < -1)
-        {
-            throw new ArgumentOutOfRangeException(nameof(request.NumWant));
-        }
+        if (request.NumWant < -1) throw new ArgumentOutOfRangeException(nameof(request.NumWant));
 
-        if (request.Port == 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(request.Port));
-        }
+        if (request.Port == 0) throw new ArgumentOutOfRangeException(nameof(request.Port));
 
         byte[] options = BuildUrlOptions(tracker);
-        byte[] packet = CreateRequest(1, 98 + options.Length);
+        byte[] packet = CreateRequest(AnnounceAction, 98 + options.Length);
         request.InfoHash.CopyTo(packet, 16);
         request.PeerId.CopyTo(packet, 36);
         BinaryPrimitives.WriteInt64BigEndian(packet.AsSpan(56), request.Downloaded);
@@ -82,7 +69,7 @@ internal sealed class UdpTrackerClient
         ct.ThrowIfCancellationRequested();
         ValidateTracker(tracker);
         ValidateHash(infoHash, nameof(infoHash));
-        byte[] packet = CreateRequest(2, 36);
+        byte[] packet = CreateRequest(ScrapeAction, 36);
         infoHash.CopyTo(packet, 16);
         return RequestAsync(tracker, packet, ct);
     }
@@ -98,12 +85,13 @@ internal sealed class UdpTrackerClient
             IPAddress[] addresses = await ResolveAsync(tracker, operationCt).ConfigureAwait(false);
             // Covers the largest non-jumbo UDP datagram, so an oversized reply cannot be silently truncated.
             byte[] receiveBuffer = new byte[65536];
-            byte[] connect = CreateRequest(0, 16);
+            byte[] connect = CreateRequest(ConnectAction, 16);
             BinaryPrimitives.WriteUInt64BigEndian(connect, ProtocolId);
             ulong connectionId = 0;
             long connectedAt = 0;
             bool hasConnection = false;
             bool connectedOnce = false;
+            bool connectionRefused = false;
             int addressIndex = 0;
             Exception? lastFailure = null;
 
@@ -154,6 +142,16 @@ internal sealed class UdpTrackerClient
                     return ParseResponse(receiveBuffer.AsSpan(0, received), socket.AddressFamily,
                         BinaryPrimitives.ReadInt32BigEndian(packet.AsSpan(8)));
                 }
+                catch (TrackerRejectedException ex) when (ex.Message.Contains("connection id", StringComparison.OrdinalIgnoreCase))
+                {
+                    // The tracker forgot the connection (restart, other server behind the same name): not a refusal of
+                    // the torrent. A new connection is asked for once, then the announce is left to the next retry.
+                    if (connectionRefused) throw new IOException(ex.Message, ex);
+                    connectionRefused = true;
+                    lastFailure = ex;
+                    hasConnection = false;
+                    RandomNumberGenerator.Fill(connect.AsSpan(12, 4));
+                }
                 catch (TimeoutException ex)
                 {
                     lastFailure = ex;
@@ -174,10 +172,7 @@ internal sealed class UdpTrackerClient
             }
 
             operationCt.ThrowIfCancellationRequested();
-            if (lastFailure is TimeoutException)
-            {
-                throw new TimeoutException(Strings.UdpTrackerRetryLimitReached, lastFailure);
-            }
+            if (lastFailure is TimeoutException) throw new TimeoutException(Strings.UdpTrackerRetryLimitReached, lastFailure);
 
             throw new IOException(Strings.UdpTrackerRetryLimitReached, lastFailure);
         }
@@ -205,10 +200,7 @@ internal sealed class UdpTrackerClient
         try
         {
             int sent = await socket.SendAsync(packet.AsMemory(), SocketFlags.None, attemptCt).ConfigureAwait(false);
-            if (sent != packet.Length)
-            {
-                throw new IOException(Strings.UdpTrackerRequestIncomplete);
-            }
+            if (sent != packet.Length) throw new IOException(Strings.UdpTrackerRequestIncomplete);
 
             while (true)
             {
@@ -216,29 +208,13 @@ internal sealed class UdpTrackerClient
                 attemptCt.ThrowIfCancellationRequested();
                 int length = await socket.ReceiveAsync(buffer.AsMemory(), SocketFlags.None, attemptCt).ConfigureAwait(false);
                 attemptCt.ThrowIfCancellationRequested();
-                if (length < 8 || BinaryPrimitives.ReadUInt32BigEndian(buffer.AsSpan(4)) != transaction)
-                {
-                    continue;
-                }
+                if (length < 8 || BinaryPrimitives.ReadUInt32BigEndian(buffer.AsSpan(4)) != transaction) continue;
 
-                if (length > MaxPacketBytes)
-                {
-                    throw new InvalidDataException(Strings.UdpTrackerResponseExceedsPacket);
-                }
+                if (length > MaxPacketBytes) throw new InvalidDataException(Strings.UdpTrackerResponseExceedsPacket);
 
                 int action = BinaryPrimitives.ReadInt32BigEndian(buffer);
-                if (action == 3)
-                {
-                    int messageLength = Math.Min(length - 8, 1024);
-                    string message = Encoding.UTF8.GetString(buffer, 8, messageLength);
-                    string suffix = length - 8 > messageLength ? "…" : string.Empty;
-                    throw new TrackerRejectedException(message + suffix);
-                }
-
-                if (action == expectedAction)
-                {
-                    return length;
-                }
+                if (action == ErrorAction) throw new TrackerRejectedException(buffer.AsSpan(8, length - 8));
+                if (action == expectedAction) return length;
             }
         }
         catch (OperationCanceledException ex) when (!ct.IsCancellationRequested && deadline.IsCancellationRequested)
@@ -268,10 +244,7 @@ internal sealed class UdpTrackerClient
                 }
             }
 
-            if (usable.Count == 0)
-            {
-                throw new IOException(Strings.UdpTrackerHasNoAddress);
-            }
+            if (usable.Count == 0) throw new IOException(Strings.UdpTrackerHasNoAddress);
 
             // Put the other address family next so a silent route cannot exhaust every attempt on one family.
             int otherFamily = usable.FindIndex(address => address.AddressFamily != usable[0].AddressFamily);
@@ -294,7 +267,7 @@ internal sealed class UdpTrackerClient
     {
         RequireLength(packet.Length, 20);
         ValueDictionary result = new();
-        if (action == 2)
+        if (action == ScrapeAction)
         {
             result["complete"] = new ValueNumber(BinaryPrimitives.ReadUInt32BigEndian(packet[8..]));
             result["downloaded"] = new ValueNumber(BinaryPrimitives.ReadUInt32BigEndian(packet[12..]));
@@ -303,16 +276,11 @@ internal sealed class UdpTrackerClient
         }
 
         int stride = family == AddressFamily.InterNetworkV6 ? 18 : 6;
-        if ((packet.Length - 20) % stride != 0)
-        {
-            throw new InvalidDataException(Strings.UdpTrackerAnnounceContainsIncomplete);
-        }
-
         result["interval"] = new ValueNumber(BinaryPrimitives.ReadUInt32BigEndian(packet[8..]));
         result["incomplete"] = new ValueNumber(BinaryPrimitives.ReadUInt32BigEndian(packet[12..]));
         result["complete"] = new ValueNumber(BinaryPrimitives.ReadUInt32BigEndian(packet[16..]));
         result[family == AddressFamily.InterNetworkV6 ? "peers6" : "peers"] =
-            new ValueString(Encoding.Latin1.GetString(packet[20..]));
+            new ValueString(packet[20..(packet.Length - (packet.Length - 20) % stride)].ToArray());
         return result;
     }
 
@@ -368,28 +336,17 @@ internal sealed class UdpTrackerClient
             throw new ArgumentException(Strings.UdpTrackerUrlNeedsPort, nameof(tracker));
         }
 
-        if (tracker.UserInfo.Length != 0)
-        {
-            throw new ArgumentException(Strings.UdpTrackerUserInfoUnsupported, nameof(tracker));
-        }
+        if (tracker.UserInfo.Length != 0) throw new ArgumentException(Strings.UdpTrackerUserInfoUnsupported, nameof(tracker));
     }
 
     private static void ValidateHash(byte[] value, string name)
     {
         ArgumentNullException.ThrowIfNull(value, name);
-        if (value.Length != 20)
-        {
-            throw new ArgumentException(Strings.Udp20BytesRequired, name);
-        }
+        if (value.Length != 20) throw new ArgumentException(Strings.Udp20BytesRequired, name);
     }
 
     private static void RequireLength(int actual, int minimum)
     {
-        if (actual < minimum)
-        {
-            throw new InvalidDataException(Strings.UdpTrackerResponseTruncated(actual, minimum));
-        }
+        if (actual < minimum) throw new InvalidDataException(Strings.UdpTrackerResponseTruncated(actual, minimum));
     }
 }
-
-internal sealed class TrackerRejectedException(string message) : IOException(message);

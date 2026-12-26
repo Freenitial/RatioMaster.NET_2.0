@@ -1,11 +1,7 @@
 namespace RatioMaster.Models;
 
-using System;
-using System.Collections.Generic;
 using System.Collections.Immutable;
 using System.Globalization;
-using System.IO;
-using System.Linq;
 using System.Text;
 using System.Text.Json;
 
@@ -80,9 +76,9 @@ internal static class ClientCatalogLoader
                 Query = OptionalString(entry, "query") ?? template.Query,
                 PeerIdLiteralPrefix = OptionalString(entry, "peerIdLiteralPrefix") ?? template.PeerIdLiteralPrefix,
                 PeerIdTail = ParseTail(OptionalString(entry, "peerIdTail"), template.PeerIdTail),
-                PeerIdByteMinimum = Integer(entry, "peerIdByteMinimum", template.PeerIdByteMinimum),
-                PeerIdByteMaximum = Integer(entry, "peerIdByteMaximum", template.PeerIdByteMaximum),
-                Unreserved = unreserved ?? (encodingName is null ? template.Unreserved : ClientEncoding.UnreservedFor(ParseEncoding(encodingName))),
+                PeerIdByteMinimum = Byte(entry, "peerIdByteMinimum", template.PeerIdByteMinimum),
+                PeerIdByteMaximum = Byte(entry, "peerIdByteMaximum", template.PeerIdByteMaximum),
+                Unreserved = unreserved ?? (encodingName is null ? template.Unreserved : ParseEncoding(encodingName)),
                 HashUpperCase = Boolean(entry, "hashUpperCase", template.HashUpperCase),
                 PeerIdUpperCase = Boolean(entry, "peerIdUpperCase", template.PeerIdUpperCase),
                 KeyLength = Integer(entry, "keyLength", template.KeyLength),
@@ -129,8 +125,7 @@ internal static class ClientCatalogLoader
             throw Invalid("extensionClient must contain at most 64 printable characters.");
         if (wire.RequestQueue is < 1 or > 10000) throw Invalid("extensionRequestQueue must be between 1 and 10000.");
         if (wire.KeepAliveSeconds is < 30 or > 300) throw Invalid("keepAliveSeconds must be between 30 and 300.");
-        if (profile.PeerIdByteMinimum is < 0 or > 255 || profile.PeerIdByteMaximum < profile.PeerIdByteMinimum
-            || profile.PeerIdByteMaximum > 255) throw Invalid("The peer ID byte range must lie inside 0 through 255.");
+        if (profile.PeerIdByteMaximum < profile.PeerIdByteMinimum) throw Invalid("The peer ID byte range is empty.");
         if (!profile.PeerIdPrefix.StartsWith(profile.PeerIdLiteralPrefix, StringComparison.Ordinal)
             || profile.PeerIdLiteralPrefix.Any(value => !IsLabelByte(value)))
             throw Invalid("peerIdLiteralPrefix must be a URL-safe beginning of the raw prefix.");
@@ -188,7 +183,7 @@ internal static class ClientCatalogLoader
         {
             string[] parts = entry.Trim().Split(';');
             string name = parts[0].Trim().ToLowerInvariant();
-            if (name is not ("gzip" or "x-gzip" or "deflate" or "x-deflate" or "br" or "identity") || !seen.Add(name))
+            if (name is not ("gzip" or "x-gzip" or "deflate" or "x-deflate" or "br" or "zstd" or "identity") || !seen.Add(name))
                 throw Invalid("Unsupported or duplicate Accept-Encoding: " + name);
             if (parts.Length == 1) continue;
             if (parts.Length != 2) throw Invalid("Invalid Accept-Encoding parameters.");
@@ -251,7 +246,7 @@ internal static class ClientCatalogLoader
         {
             if (line.ValueKind != JsonValueKind.String) throw Invalid("Header lines must be strings.");
             string value = line.GetString()!;
-            if (value.Contains('\r') || value.Contains('\n')) throw Invalid("Each header entry must contain exactly one line.");
+            if (value.Length == 0 || value.Contains('\r') || value.Contains('\n')) throw Invalid("Each header entry must contain exactly one line.");
             result.Append(value).Append("\r\n");
         }
         return result.ToString();
@@ -284,6 +279,10 @@ internal static class ClientCatalogLoader
         return result;
     }
 
+    private static byte Byte(JsonElement element, string name, byte fallback) =>
+        Integer(element, name, fallback) is >= byte.MinValue and <= byte.MaxValue and var value
+            ? (byte)value : throw Invalid(name + " must be between 0 and 255.");
+
     private static bool Boolean(JsonElement element, string name, bool fallback)
     {
         if (!element.TryGetProperty(name, out JsonElement value)) return fallback;
@@ -301,11 +300,12 @@ internal static class ClientCatalogLoader
         _ => throw Invalid("Unknown peerIdTail: " + name),
     };
 
-    private static ClientUrlEncoding ParseEncoding(string name) => name switch
+    /// <summary>The punctuation each named policy leaves unescaped.</summary>
+    private static string ParseEncoding(string name) => name switch
     {
-        "libtorrent" => ClientUrlEncoding.Libtorrent,
-        "rfc3986" => ClientUrlEncoding.Rfc3986,
-        "alphanumeric" => ClientUrlEncoding.Alphanumeric,
+        "libtorrent" => ClientEncoding.LibtorrentUnreserved,
+        "rfc3986" => ClientEncoding.Rfc3986Unreserved,
+        "alphanumeric" => string.Empty,
         _ => throw Invalid("Unknown urlEncoding: " + name),
     };
 
@@ -334,7 +334,7 @@ internal static class ClientCatalogLoader
             "libtorrent" => ExtensionHandshakeStyle.Libtorrent,
             "transmission" => ExtensionHandshakeStyle.Transmission,
             "utorrent" => ExtensionHandshakeStyle.UTorrent,
-            string other => throw Invalid("Unknown extensionStyle: " + other),
+            { } other => throw Invalid("Unknown extensionStyle: " + other),
         };
         return template with
         {

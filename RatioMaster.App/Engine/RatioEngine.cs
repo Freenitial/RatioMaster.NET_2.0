@@ -1,13 +1,8 @@
 namespace RatioMaster.Engine;
 
-using System;
-using System.Collections.Generic;
 using System.Globalization;
-using System.IO;
 using System.Net;
 using System.Text;
-using System.Threading;
-using System.Threading.Tasks;
 using RatioMaster.BitTorrent;
 using RatioMaster.Localization;
 using RatioMaster.Models;
@@ -23,19 +18,25 @@ internal sealed class RatioEngine(
 {
     private const int MinimumIntervalSeconds = 60;
     private const int MaximumIntervalSeconds = 86400;
+
+    /// <summary>A failed announce is retried after one minute, then after twice as long each time, up to half an hour.</summary>
     private const int RetryDelaySeconds = 60;
+    private const int MaximumRetryDelaySeconds = 1800;
+
+    /// <summary>Longer tracker delays are shortened to a week, the limit libtorrent 2.1 applies.</summary>
+    private const int MaximumTrackerDelaySeconds = 7 * 86400;
+
+    /// <summary>The session ticks every second: a longer gap means the computer slept and transferred nothing.</summary>
+    private const double MaximumTickSeconds = 60;
     private const int MaximumTrackerIdBytes = 1024;
-    private const int MaximumWarningBytes = 4096;
 
     /// <summary>The refusal of the same completed announce that is treated as final; earlier ones are retried.</summary>
     private const int MaximumCompletionRefusals = 3;
-    private static readonly Encoding Latin1 = Encoding.Latin1;
     private readonly TimeProvider clock = timeProvider ?? TimeProvider.System;
     private readonly PeerListenerHub hub = listenerHub ?? PeerListenerHub.Shared;
     private readonly object sync = new();
     private readonly SemaphoreSlim announceSignal = new(0, 1);
     private readonly CancellationTokenSource lifetime = new();
-    private readonly RandomStringGenerator encoding = new();
     private readonly UdpTrackerClient udp = new();
     private SessionConfig cfg = null!;
     private ClientProfile profile = null!;
@@ -49,11 +50,13 @@ internal sealed class RatioEngine(
     // have: bytes present (drives left). uploaded/downloaded: cumulative totals for display; announces report
     // the growth since this session started, as a client restarting a torrent reports its new session's transfer.
     private long have, uploaded, downloaded, uploadBase, downloadBase;
-    private long nextAnnounce, lastTick, startedAt, stoppedAt, earliestAnnounce, keyCreatedAt;
+    private long nextAnnounce, lastTick, startedAt, stoppedAt, earliestAnnounce, keyCreatedAt, lastClockCheck;
+    private DateTimeOffset lastWallClock;
     private byte[] infoHash = [];
+    private ushort port;
     private string currentKey = string.Empty;
     private double upFraction, downFraction, upFactor = 0.85, downFactor = 0.85;
-    private int interval, minimumInterval, seeders = -1, leechers = -1, completedRefusals;
+    private int interval, minimumInterval, seeders = -1, leechers = -1, completedRefusals, failedAnnounces;
     private string networkError = string.Empty;
     private string trackerWarning = string.Empty;
     private string trackerId = string.Empty;
@@ -68,7 +71,6 @@ internal sealed class RatioEngine(
     internal event Action<EngineStats>? Stats;
     internal event Action<StopNotice>? Stopped;
     internal event Action<string>? KeyChanged;
-    internal event Action<EngineAlert, string>? Alert;
 
     /// <summary>Raised after the tracker accepted an announce: a natural point to persist counters.</summary>
     internal event Action? Announced;
@@ -84,18 +86,23 @@ internal sealed class RatioEngine(
         {
             if (initialized) throw new InvalidOperationException(Strings.EngineAlreadyStarted);
             if (config.InfoHash.Length != 20) throw new ArgumentException(Strings.EngineInfoHashLength);
-            if (Latin1.GetByteCount(config.PeerID) != 20 || config.PeerID.Any(c => c > 255))
+            if (Encoding.Latin1.GetByteCount(config.PeerID) != 20 || config.PeerID.Any(c => c > 255))
                 throw new ArgumentException(Strings.EnginePeerIdLength);
             if (!Uri.TryCreate(config.Tracker, UriKind.Absolute, out Uri? uri)
                 || uri.Scheme is not ("http" or "https" or "udp"))
                 throw new ArgumentException(Strings.EngineTrackerScheme);
             if (uri.Scheme == "udp" && config.Proxy.Kind != ProxyKind.None)
                 throw new ArgumentException(Strings.UdpProxyUnsupported);
-            if (!ushort.TryParse(config.Port, out ushort port) || port == 0)
+            if (uri.Scheme == "udp" && uri.Port is < 1 or > 65535)
+                throw new ArgumentException(Strings.UdpTrackerUrlNeedsPort);
+            if (uri.Scheme == "udp" && !uint.TryParse(config.Key, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out _))
+                throw new ArgumentException(Strings.UdpKeyFormat);
+            if (!ushort.TryParse(config.Port, NumberStyles.None, CultureInfo.InvariantCulture, out ushort listeningPort) || listeningPort == 0)
                 throw new ArgumentException(Strings.EnginePortRange);
             if (config.TotalLength < 0) throw new ArgumentException(Strings.EngineInvalidSize);
             if (!double.IsFinite(config.FinishedPercent)) throw new ArgumentException(Strings.EngineFinishedFinite);
             cfg = config;
+            port = listeningPort;
             profile = config.Client.Snapshot();
             sessionProxy = new ProxyConfig
             {
@@ -112,7 +119,8 @@ internal sealed class RatioEngine(
             downloaded = downloadBase = Math.Max(0, config.ResumeDownloaded);
             completedSent = have == config.TotalLength;
             interval = RegularInterval(Math.Clamp(config.Interval, MinimumIntervalSeconds, MaximumIntervalSeconds));
-            lastTick = startedAt = keyCreatedAt = clock.GetTimestamp();
+            lastTick = startedAt = keyCreatedAt = lastClockCheck = clock.GetTimestamp();
+            lastWallClock = clock.GetUtcNow();
             Schedule(interval);
             initialized = active = true;
             QueueAnnounce();
@@ -179,6 +187,7 @@ internal sealed class RatioEngine(
         {
             if (!active || stopRequested) return;
             Accumulate();
+            AdvancePastSleep();
             bool completed = !completedSent && !completionPending && have == cfg.TotalLength;
             if (completed) completionPending = true;
             stopReason = StopReason();
@@ -197,7 +206,7 @@ internal sealed class RatioEngine(
     private void Accumulate()
     {
         long now = clock.GetTimestamp();
-        double seconds = Math.Max(0, clock.GetElapsedTime(lastTick, now).TotalSeconds);
+        double seconds = Math.Clamp(clock.GetElapsedTime(lastTick, now).TotalSeconds, 0, MaximumTickSeconds);
         lastTick = now;
         if (!active || !accepted || userPaused) return;
         if (!noLeechers)
@@ -215,6 +224,21 @@ internal sealed class RatioEngine(
         }
     }
 
+    /// <summary>
+    /// The Linux and macOS session clocks stop while the computer sleeps, unlike the tracker's. The time slept, seen
+    /// on the wall clock, brings the next announce forward, never before the tracker's minimum interval.
+    /// </summary>
+    private void AdvancePastSleep()
+    {
+        long now = clock.GetTimestamp();
+        DateTimeOffset wallClock = clock.GetUtcNow();
+        double slept = (wallClock - lastWallClock - clock.GetElapsedTime(lastClockCheck, now)).TotalSeconds;
+        (lastClockCheck, lastWallClock) = (now, wallClock);
+        if (slept <= MaximumTickSeconds) return;
+        long skipped = (long)Math.Min(slept, MaximumTrackerDelaySeconds) * clock.TimestampFrequency;
+        nextAnnounce = Math.Max(earliestAnnounce, nextAnnounce - skipped);
+    }
+
     private static double Drift(double value) => Math.Clamp(value + (Random.Shared.NextDouble() - 0.5) * 0.12, 0.55, 1.15);
     private static long AddBytes(long total, long rate, double seconds, double factor, ref double fraction)
     {
@@ -225,11 +249,7 @@ internal sealed class RatioEngine(
         return total + whole;
     }
 
-    private long Deadline(int seconds)
-    {
-        try { return checked(clock.GetTimestamp() + (long)Math.Max(1, seconds) * clock.TimestampFrequency); }
-        catch (OverflowException) { throw new TrackerScheduleException(Strings.TrackerDelayUnrepresentable); }
-    }
+    private long Deadline(int seconds) => clock.GetTimestamp() + Math.Max(1, seconds) * clock.TimestampFrequency;
     private void Schedule(int seconds) => nextAnnounce = Deadline(seconds);
     private int Remaining() => SecondsUntil(nextAnnounce);
     private int SecondsUntil(long timestamp) => (int)Math.Clamp(Math.Ceiling((timestamp - clock.GetTimestamp()) / (double)clock.TimestampFrequency), 0, int.MaxValue);
@@ -308,6 +328,7 @@ internal sealed class RatioEngine(
                 // the accepted completed nor skip the stopped that a started tracker now expects.
                 if (!accepted) lastTick = clock.GetTimestamp();
                 accepted = true;
+                failedAnnounces = 0;
                 if (eventName == "completed") { completedSent = true; completionPending = false; completedRefusals = 0; }
             }
             ct.ThrowIfCancellationRequested();
@@ -329,8 +350,7 @@ internal sealed class RatioEngine(
             }
             if (warning.Length > 0) Log?.Invoke(Strings.TrackerWarning(warning));
             Log?.Invoke(Strings.LogUpdatingInterval(Math.Max(interval, minimumInterval)));
-            if (dict.Contains("peers")) LogPeers(dict["peers"]);
-            if (dict.Contains("peers6")) LogPeers6(dict["peers6"]);
+            LogPeers(dict);
             Publish();
             Announced?.Invoke();
             if (!haveCounts && host.RequestScrape) await ScrapeAsync(ct).ConfigureAwait(false);
@@ -341,23 +361,21 @@ internal sealed class RatioEngine(
         {
             if (eventName != "completed" || !RetryRefusedCompletion(ex.Message)) Reject(ex.Message);
         }
-        catch (TrackerScheduleException ex)
-        {
-            Fail(ex.Message);
-            _ = StopAsync(Strings.StoppedScheduleError, error: true);
-        }
         catch (Exception ex)
         {
             lock (sync)
             {
                 if (!active) return false;
-                nextAnnounce = Math.Max(Deadline(RetryDelaySeconds), earliestAnnounce);
+                nextAnnounce = Math.Max(Deadline(RetryDelay(++failedAnnounces)), earliestAnnounce);
             }
             Fail(ex.Message);
             Log?.Invoke(Strings.LogWillRetry(Remaining()));
         }
         return false;
     }
+
+    private static int RetryDelay(int failures) =>
+        Math.Min(MaximumRetryDelaySeconds, RetryDelaySeconds << Math.Clamp(failures - 1, 0, 10));
 
     /// <summary>
     /// Some trackers (NexusPHP among them) turn a too-early completed announce into a failure reason. The torrent
@@ -372,7 +390,7 @@ internal sealed class RatioEngine(
             if (!active) return true;
             if (++completedRefusals >= MaximumCompletionRefusals) return false;
             nextAnnounce = earliestAnnounce = Math.Max(Deadline(Math.Max(RetryDelaySeconds, minimumInterval)), earliestAnnounce);
-            trackerWarning = Strings.CompletionRefused(message);
+            (trackerWarning, networkError, failedAnnounces) = (Strings.CompletionRefused(message), string.Empty, 0);
         }
         Log?.Invoke(Strings.CompletionRefused(message));
         Log?.Invoke(Strings.LogWillRetry(Remaining()));
@@ -395,18 +413,9 @@ internal sealed class RatioEngine(
         dict.Contains(name) && long.TryParse(BEncode.String(dict[name]), NumberStyles.Integer, CultureInfo.InvariantCulture, out long number) && number >= 0
             ? (int)Math.Min(int.MaxValue, number) : null;
 
-    private static int? ReadTrackerDelay(ValueDictionary response, string name)
-    {
-        if (!response.Contains(name)) return null;
-        string? text = BEncode.String(response[name]);
-        if (string.IsNullOrWhiteSpace(text)) return null;
-        if (!long.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out long seconds)
-            || seconds > int.MaxValue)
-            throw new TrackerScheduleException(Strings.TrackerDelayOutOfRange(name));
-        return seconds >= 0 ? (int)seconds : null;
-    }
-
-    private sealed class TrackerScheduleException(string message) : IOException(message);
+    /// <summary>A delay the tracker does not express as a number is ignored, as real clients do.</summary>
+    private static int? ReadTrackerDelay(ValueDictionary response, string name) =>
+        ReadCount(response, name) is { } seconds ? Math.Min(seconds, MaximumTrackerDelaySeconds) : null;
 
     private string ApplyResponseMetadata(ValueDictionary response)
     {
@@ -425,16 +434,8 @@ internal sealed class RatioEngine(
         return trackerWarning;
     }
 
-    private static string ReadWarning(ValueDictionary response)
-    {
-        if (!response.Contains("warning message") || response["warning message"] is not ValueString value) return string.Empty;
-        ReadOnlySpan<byte> bytes = value.Bytes.AsSpan(0, Math.Min(value.Length, MaximumWarningBytes));
-        string text = Encoding.UTF8.GetString(bytes);
-        StringBuilder display = new(text.Length);
-        foreach (char character in text) display.Append(char.IsControl(character) ? ' ' : character);
-        if (value.Length > MaximumWarningBytes) display.Append("…");
-        return display.ToString();
-    }
+    private static string ReadWarning(ValueDictionary response) =>
+        response.Contains("warning message") && response["warning message"] is ValueString value ? TrackerText.Read(value.Bytes) : string.Empty;
 
     /// <summary>Announce and scrape responses share the same pause/resume decision.</summary>
     private bool ApplyCounts(ValueDictionary dict)
@@ -445,7 +446,7 @@ internal sealed class RatioEngine(
         {
             Accumulate();
             leechers = peers;
-            bool pause = peers == 0;
+            bool pause = peers == 0 || (peers == 1 && IsOnlyLeecher(dict));
             if (pause != noLeechers)
             {
                 noLeechers = pause;
@@ -453,6 +454,18 @@ internal sealed class RatioEngine(
             }
         }
         return complete.HasValue && incomplete.HasValue;
+    }
+
+    /// <summary>
+    /// During its own download this session is one of the leechers the tracker counts, so a single leecher means
+    /// nobody to upload to. A tracker leaving the requester out of its counts is recognised by a peer list longer
+    /// than its number of seeders: the leecher is then somebody else.
+    /// </summary>
+    private bool IsOnlyLeecher(ValueDictionary response)
+    {
+        if (have >= cfg.TotalLength) return false;
+        int others = PeerList.CountOthers(response, port, cfg.PeerID);
+        return others <= Math.Max(0, seeders);
     }
 
     private async Task<ValueDictionary> SendAnnounceAsync(string eventName, CancellationToken ct)
@@ -486,38 +499,18 @@ internal sealed class RatioEngine(
                 throw new IOException(Strings.UdpKeyFormat);
             return await udp.AnnounceAsync(tracker, new UdpAnnounceRequest
             {
-                InfoHash = infoHash, PeerId = Latin1.GetBytes(cfg.PeerID), Downloaded = down,
-                Left = left, Uploaded = up, Key = key, Port = ushort.Parse(cfg.Port, CultureInfo.InvariantCulture),
+                InfoHash = infoHash, PeerId = Encoding.Latin1.GetBytes(cfg.PeerID), Downloaded = down,
+                Left = left, Uploaded = up, Key = key, Port = port,
                 NumWant = numWant.ParseIntOr(200),
                 Event = eventName switch { "completed" => 1, "started" => 2, "stopped" => 3, _ => 0 },
             }, ct).ConfigureAwait(false);
         }
-        string url = BuildAnnounceUrl(eventName, up, down, left, keyValue, numWant, responseTrackerId);
+        string url = TrackerUrl.Announce(cfg.Tracker, profile, new AnnounceParameters
+        {
+            InfoHash = infoHash, PeerId = cfg.PeerID, Port = cfg.Port, Event = eventName, Uploaded = up, Downloaded = down, Left = left,
+            Key = keyValue, NumWant = numWant, TrackerId = responseTrackerId, Addresses = AnnouncedAddresses(),
+        });
         return RequireResponse(await http.RequestAsync(url, profile, ct).ConfigureAwait(false));
-    }
-
-    internal string BuildAnnounceUrl(string eventName, long up, long down, long left, string keyValue, string numWant, string responseTrackerId) =>
-        BuildAnnounceUrl(profile, cfg.Tracker, infoHash, cfg.PeerID, cfg.Port, eventName, up, down, left, keyValue, numWant, responseTrackerId, AnnouncedAddresses());
-
-    /// <summary>The announce URL exactly as the emulated client writes it; pure, so request fixtures can pin every byte.</summary>
-    internal static string BuildAnnounceUrl(ClientProfile profile, string trackerUrl, byte[] infoHash, string peerId, string port, string eventName,
-        long up, long down, long left, string keyValue, string numWant, string responseTrackerId, IReadOnlyList<IPAddress> addresses)
-    {
-        RandomStringGenerator encoding = new();
-        string query = profile.Query
-            .Replace("{infohash}", encoding.UrlEncode(Latin1.GetString(infoHash), profile.HashUpperCase, profile.Unreserved))
-            .Replace("{peerid}", profile.EncodePeerId(peerId))
-            .Replace("{port}", port).Replace("{uploaded}", up.ToString(CultureInfo.InvariantCulture))
-            .Replace("{downloaded}", down.ToString(CultureInfo.InvariantCulture)).Replace("{left}", left.ToString(CultureInfo.InvariantCulture))
-            .Replace("{key}", encoding.UrlEncode(keyValue, false, profile.Unreserved)).Replace("{numwant}", encoding.UrlEncode(numWant, false, profile.Unreserved))
-            .Replace("{event}", eventName.Length > 0 ? "&event=" + eventName : string.Empty);
-        string url = AppendTrackerQuery(trackerUrl, query);
-        if (responseTrackerId.Length > 0)
-            url = SetQueryParameter(url, "trackerid", encoding.UrlEncode(responseTrackerId, false, profile.Unreserved));
-        foreach (IPAddress address in addresses)
-            url += (address.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork ? "&ipv4=" : "&ipv6=")
-                + encoding.UrlEncode(address.ToString(), profile.HashUpperCase, profile.Unreserved);
-        return url;
     }
 
     /// <summary>
@@ -543,48 +536,12 @@ internal sealed class RatioEngine(
         }
     }
 
-    private static string WithoutFragment(string url)
-    {
-        int fragment = url.IndexOf('#');
-        return fragment >= 0 ? url[..fragment] : url;
-    }
-
-    /// <summary>
-    /// Preserves the original escaped path and query while adding tracker parameters. Like libtorrent and Transmission,
-    /// an existing query is always followed by '&amp;', even when the URL already ends with '?' or '&amp;'.
-    /// </summary>
-    private static string AppendTrackerQuery(string url, string query)
-    {
-        url = WithoutFragment(url);
-        if (query.Length == 0) return url;
-        return url + (url.Contains('?') ? "&" : "?") + query;
-    }
-
-    private static string SetQueryParameter(string url, string name, string value)
-    {
-        int queryStart = url.IndexOf('?');
-        if (queryStart < 0) return AppendTrackerQuery(url, name + "=" + value);
-        List<string> parameters = [];
-        bool replaced = false;
-        foreach (string parameter in url[(queryStart + 1)..].Split('&'))
-        {
-            if (parameter == name || parameter.StartsWith(name + "=", StringComparison.Ordinal))
-            {
-                if (!replaced) parameters.Add(name + "=" + value);
-                replaced = true;
-            }
-            else parameters.Add(parameter);
-        }
-        if (!replaced) return AppendTrackerQuery(url, name + "=" + value);
-        return url[..(queryStart + 1)] + string.Join('&', parameters);
-    }
-
     private static ValueDictionary RequireResponse(TrackerResponse? response)
     {
         if (response is null) throw new IOException(Strings.TrackerNoResponse);
         if (response.Dict is { } dict) ThrowIfRejected(dict);
-        if (response.Error.Length > 0) throw new IOException(response.Error);
         if (response.StatusCode >= 400) throw new IOException(Strings.TrackerHttpStatus(response.StatusCode));
+        if (response.Error.Length > 0) throw new IOException(response.Error);
         if (response.Oversized) throw new IOException(Strings.TrackerResponseTooLarge);
         return response.Dict ?? throw new IOException(Strings.TrackerUndecodable);
     }
@@ -592,8 +549,7 @@ internal sealed class RatioEngine(
     private static void ThrowIfRejected(ValueDictionary response)
     {
         if (!response.Contains("failure reason")) return;
-        string failure = response["failure reason"] is ValueString value ? value.String : string.Empty;
-        throw new TrackerRejectedException(string.IsNullOrWhiteSpace(failure) ? Strings.TrackerRejectedEmpty : failure);
+        throw new TrackerRejectedException((response["failure reason"] as ValueString)?.Bytes);
     }
 
     private async Task ScrapeAsync(CancellationToken ct)
@@ -605,13 +561,7 @@ internal sealed class RatioEngine(
             if (tracker.Scheme == "udp") result = await udp.ScrapeAsync(tracker, infoHash, ct).ConfigureAwait(false);
             else
             {
-                string original = WithoutFragment(cfg.Tracker);
-                int query = original.IndexOf('?');
-                string path = query >= 0 ? original[..query] : original;
-                int slash = path.LastIndexOf('/');
-                if (slash < 0 || !path[(slash + 1)..].StartsWith("announce", StringComparison.OrdinalIgnoreCase)) return;
-                string scrape = path[..(slash + 1)] + "scrape" + path[(slash + 9)..] + (query >= 0 ? original[query..] : string.Empty);
-                string url = AppendTrackerQuery(scrape, "info_hash=" + encoding.UrlEncode(Latin1.GetString(infoHash), profile.HashUpperCase, profile.Unreserved));
+                if (TrackerUrl.Scrape(cfg.Tracker, profile, infoHash) is not { } url) return;
                 ValueDictionary dict = RequireResponse(await http.RequestAsync(url, profile, ct).ConfigureAwait(false));
                 string warning = ReadWarning(dict);
                 if (warning.Length > 0)
@@ -620,7 +570,7 @@ internal sealed class RatioEngine(
                     Log?.Invoke(Strings.TrackerWarning(warning));
                 }
                 if (!dict.Contains("files") || dict["files"] is not ValueDictionary files) return;
-                string key = Latin1.GetString(infoHash);
+                string key = Encoding.Latin1.GetString(infoHash);
                 result = files.Contains(key) ? files[key] as ValueDictionary : null;
             }
             ct.ThrowIfCancellationRequested();
@@ -743,24 +693,17 @@ internal sealed class RatioEngine(
         }
     }
 
-    private void Publish()
-    {
-        EngineStats stats = GetStats();
-        Stats?.Invoke(stats);
-        if (!stats.IsActive) return;
-        if (Alert is { } alert) alert(stats.AlertLevel, stats.AlertMessage);
-        else host.ApplyAlert(stats.AlertLevel, stats.AlertMessage);
-    }
+    private void Publish() => Stats?.Invoke(GetStats());
 
-    private (EngineAlert Level, string Message) CurrentAlert()
+    private (AlertLevel Level, string Message) CurrentAlert()
     {
-        if (networkError.Length > 0) return (EngineAlert.Error, networkError);
-        if (!active) return (EngineAlert.None, string.Empty);
-        if (userPaused) return (EngineAlert.Warning, Strings.AlertPausedByYou);
-        if (noLeechers) return (EngineAlert.Warning, Strings.AlertNoLeechers);
-        if (trackerWarning.Length > 0) return (EngineAlert.Warning, trackerWarning);
-        if (listenerProblem.Length > 0) return (EngineAlert.Warning, listenerProblem);
-        return !accepted ? (EngineAlert.Warning, Strings.AlertWaitingForTracker) : (EngineAlert.Ok, Strings.AlertTrackerOk);
+        if (networkError.Length > 0) return (AlertLevel.Error, networkError);
+        if (!active) return (AlertLevel.None, string.Empty);
+        if (userPaused) return (AlertLevel.Warning, Strings.AlertPausedByYou);
+        if (noLeechers) return (AlertLevel.Warning, Strings.AlertNoLeechers);
+        if (trackerWarning.Length > 0) return (AlertLevel.Warning, trackerWarning);
+        if (listenerProblem.Length > 0) return (AlertLevel.Warning, listenerProblem);
+        return !accepted ? (AlertLevel.Warning, Strings.AlertWaitingForTracker) : (AlertLevel.Ok, Strings.AlertTrackerOk);
     }
     private void Fail(string message)
     {
@@ -772,7 +715,7 @@ internal sealed class RatioEngine(
     private string? StopReason()
     {
         StopConditionSettings condition = host.StopCondition;
-        double value = condition.Value.ParseDoubleOr(double.NaN);
+        double value = condition.Value;
         if (!double.IsFinite(value) || value < 0) return null;
         long denominator = Math.Max(have, downloaded);
         return condition.Condition switch
@@ -814,11 +757,10 @@ internal sealed class RatioEngine(
             return;
         }
         lock (sync) { if (peerRegistration is not null) return; }
-        int port = int.Parse(cfg.Port, CultureInfo.InvariantCulture);
         PeerTorrent torrent = new()
         {
             InfoHashes = cfg.PeerInfoHashes ?? [infoHash],
-            PeerId = Latin1.GetBytes(cfg.PeerID),
+            PeerId = Encoding.Latin1.GetBytes(cfg.PeerID),
             Wire = profile.PeerWire,
             AdvertisedPort = port,
             IsPrivate = cfg.IsPrivate,
@@ -865,40 +807,11 @@ internal sealed class RatioEngine(
         Publish();
     }
 
-    private void LogPeers(IBEncodeValue peers)
+    /// <summary>Trackers send IPv6 peers apart from the others (BEP 7).</summary>
+    private void LogPeers(ValueDictionary response)
     {
-        try
-        {
-            if (peers is ValueString ps)
-            {
-                Log?.Invoke("peers: " + PeerList.FormatCompact(ps.Bytes, 4));
-            }
-            else if (peers is ValueList pl)
-            {
-                Log?.Invoke("peers: " + PeerList.FormatDictionary(pl));
-            }
-        }
-        catch (Exception ex)
-        {
-            Log?.Invoke(Strings.PeersUnreadable(ex.Message));
-        }
-    }
-
-    /// <summary>
-    /// BEP 7 compact IPv6 peers use 18-byte records: a 16-byte address and a big-endian port.
-    /// </summary>
-    private void LogPeers6(IBEncodeValue peers)
-    {
-        try
-        {
-            if (peers is ValueString ps)
-            {
-                Log?.Invoke("peers6: " + PeerList.FormatCompact(ps.Bytes, 16));
-            }
-        }
-        catch (Exception ex)
-        {
-            Log?.Invoke(Strings.PeersUnreadable(ex.Message));
-        }
+        if (response["peers"] is ValueList list) Log?.Invoke("peers: " + PeerList.FormatDictionary(list));
+        else if (response.Contains("peers") && response["peers"] is ValueString compact) Log?.Invoke("peers: " + PeerList.FormatCompact(compact.Bytes, PeerList.IPv4Bytes));
+        if (response.Contains("peers6") && response["peers6"] is ValueString compact6) Log?.Invoke("peers6: " + PeerList.FormatCompact(compact6.Bytes, PeerList.IPv6Bytes));
     }
 }

@@ -1,5 +1,3 @@
-using System;
-using System.Linq;
 using Avalonia;
 using RatioMaster.Localization;
 using RatioMaster.Services;

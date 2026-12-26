@@ -52,27 +52,33 @@ internal static class NetworkTransportSelfTest
             {
                 ("truncated Content-Length", "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nde"),
                 ("conflicting Content-Length", "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\nde"),
-                ("ambiguous transfer coding and length", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n"),
                 ("invalid chunk size", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nZ\r\nde\r\n0\r\n\r\n"),
                 ("truncated chunk", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nde"),
                 ("missing chunk terminator", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\ndeXX0\r\n\r\n"),
-                ("missing final trailers terminator", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nde\r\n0\r\n"),
-                ("forbidden framing trailer", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nContent-Length: 2\r\n\r\n"),
-                ("unterminated chunk extension", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1;x=\"no\r\nd\r\n0\r\n\r\n"),
                 ("protocol switching", "HTTP/1.1 101 Switching Protocols\r\n\r\n"),
                 ("invalid status line", "BAD 200 OK\r\n\r\n"),
-                ("bare LF header termination", "HTTP/1.1 200 OK\n\n"),
                 ("oversized Content-Length before allocation", "HTTP/1.1 200 OK\r\nContent-Length: 8388608\r\n\r\n"),
-                ("oversized header line", "HTTP/1.1 200 OK\r\nX: " + new string('a', 8192) + "\r\n\r\n"),
+                ("oversized header line", "HTTP/1.1 200 OK\r\nX: " + new string('a', 65536) + "\r\n\r\n"),
                 ("unsupported transfer coding", "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n"),
             })
                 await CheckHttp(name + " rejected", Ascii(raw), _ => false, expectError: true);
 
+            string text = Encoding.ASCII.GetString(Body), size = Body.Length.ToString("x");
+            foreach ((string name, string raw) in new[]
+            {
+                ("bare LF line endings", $"HTTP/1.1 200 OK\nContent-Length: {Body.Length}\n\n{text}"),
+                ("a line that is no header", $"HTTP/1.1 200 OK\r\nWarning in line 3\r\nBad Name: x\r\nContent-Length: {Body.Length}\r\n\r\n{text}"),
+                ("a long cookie", $"HTTP/1.1 200 OK\r\nSet-Cookie: {new string('c', 20000)}\r\nContent-Length: {Body.Length}\r\n\r\n{text}"),
+                ("chunks beside a Content-Length", $"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n{size}  \r\n{text}\r\n0\r\n\r\n"),
+                ("chunks closed without final line", $"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{size};x=\"no\r\n{text}\r\n0\r\n"),
+                ("text after the dictionary", $"HTTP/1.1 200 OK\r\nContent-Length: {Body.Length + 2}\r\n\r\n{text}\r\n"),
+            })
+                await CheckHttp(name + " tolerated", Ascii(raw), r => r?.Dict != null);
+
             await CheckHttp("HTTP failure cannot validate bencoded success", Response(Body, status: 503), r => r?.StatusCode == 503 && r.Dict == null);
             await CheckHttp("HTTP error preserves an explicit empty tracker refusal", Response(Ascii("d14:failure reason0:e"), status: 503),
                 r => r?.StatusCode == 503 && r.Dict?.Contains("failure reason") == true);
-            await CheckHttp("trailing bencode bytes invalidate a response", Response(Join(Body, Ascii("junk"))), r => r?.Dict == null);
-            foreach (string format in new[] { "gzip", "x-gzip", "deflate", "raw-deflate", "x-deflate", "br" })
+            foreach (string format in new[] { "gzip", "x-gzip", "deflate", "raw-deflate", "x-deflate", "br", "zstd" })
             {
                 byte[] compressed = Compress(Body, format);
                 string coding = format == "raw-deflate" ? "deflate" : format;
@@ -92,8 +98,9 @@ internal static class NetworkTransportSelfTest
             await CheckHttp("unknown content encoding refused", Response(Body, extra: "Content-Encoding: mystery\r\n"), r => r is { Dict: null, Error.Length: > 0 });
             await CheckHttp("gzip expansion bounded", Response(Compress(new byte[TrackerResponse.MaxBodyBytes + 1], "gzip"),
                 extra: "Content-Encoding: gzip\r\n"), r => r?.Oversized == true && r.Dict == null);
-            await CheckHttp("Brotli expansion bounded", Response(Compress(new byte[TrackerResponse.MaxBodyBytes + 1], "br"),
-                extra: "Content-Encoding: br\r\n"), r => r?.Oversized == true && r.Dict == null);
+            foreach (string format in new[] { "br", "zstd" })
+                await CheckHttp(format + " expansion bounded", Response(Compress(new byte[TrackerResponse.MaxBodyBytes + 1], format),
+                    extra: $"Content-Encoding: {format}\r\n"), r => r?.Oversized == true && r.Dict == null);
             await CheckFragmentation();
             await CheckRedirects();
             await CheckCancellation(false);
@@ -141,13 +148,15 @@ internal static class NetworkTransportSelfTest
     {
         foreach (string invalid in new[]
         {
-            "d1:xi-0ee", "d1:xi01ee", "d1:xi-01ee", "d1:xiee", "d1:xi--1ee",
-            "d1:xi9223372036854775808ee", "d1:x01:ae", "d1:x00:e", "d1:xi1e1:xi2ee",
+            "d1:xiee", "d1:xi-ee", "d1:xi--1ee", "d1:xi1-ee", "d1:xi1.5ee", "d1:x5:ae", "di1ei1ee", "d1:x", "le", "i1e",
         })
         {
             TrackerResponse response = new(Response(Ascii(invalid)));
-            Check(response.Dict is null && response.Error.Length > 0, "malformed tracker bencoding refused: " + invalid);
+            Check(response.Dict is null, "malformed tracker bencoding refused: " + invalid);
         }
+
+        foreach (string tolerated in new[] { "d1:xi-0ee", "d1:xi01ee", "d1:x01:ae", "d1:yi9223372036854775808e1:xi1ee", "d1:xi1e1:xi2ee" })
+            Check(new TrackerResponse(Response(Ascii(tolerated))).Dict?.Contains("x") == true, "tracker bencoding tolerated: " + tolerated);
 
         string manyNodes = "d1:xl" + string.Concat(Enumerable.Repeat("0:", BEncode.MaxNodes)) + "ee";
         TrackerResponse excessive = new(Response(Ascii(manyNodes)));
@@ -233,7 +242,7 @@ internal static class NetworkTransportSelfTest
                 using NetworkStream stream = peer.GetStream();
                 string request = await ReadHeaders(stream, deadline.Token);
                 if (index == 0)
-                    await stream.WriteAsync(Response([], "Location: ../a/%2f?x=%aa&x=%AA#drop\r\n", 302), deadline.Token);
+                    await stream.WriteAsync(Response([], "Location: ../a/%2f\u00c3\u00a9?x=%aa&x=%AA#drop\r\n", 302), deadline.Token);
                 else
                 {
                     last = request;
@@ -246,9 +255,9 @@ internal static class NetworkTransportSelfTest
             TrackerResponse? response = await new TrackerClient(new(), _ => { }).RequestAsync(
                 $"http://127.0.0.1:{port}/base/announce?secret=%2F", Profile, deadline.Token);
             await server;
-            Check(response?.Dict != null && last.StartsWith("GET /a/%2f?x=%aa&x=%AA HTTP/1.1\r\n", StringComparison.Ordinal),
-                "relative redirect preserves encoded request target through transport");
-            Check(TrackerClient.ResolveRedirect("http://a.test/x/%2e%2e/z?x=1", "?x=%2f&x=%2F") ==
+            Check(response?.Dict != null && last.StartsWith("GET /a/%2f%C3%A9?x=%aa&x=%AA HTTP/1.1\r\n", StringComparison.Ordinal),
+                "relative redirect preserves the escapes and raw bytes of its target through transport");
+            Check(TrackerUrl.ResolveRedirect("http://a.test/x/%2e%2e/z?x=1", "?x=%2f&x=%2F") ==
                 "http://a.test/x/%2e%2e/z?x=%2f&x=%2F", "query-only redirect preserves encoded path");
         }
         finally { listener.Stop(); }
@@ -467,7 +476,7 @@ internal static class NetworkTransportSelfTest
     private static byte[] Response(byte[] body, string extra = "", int status = 200) =>
         Join(Ascii($"HTTP/1.1 {status} Fixture\r\nContent-Length: {body.Length}\r\n{extra}\r\n"), body);
 
-    private static byte[] Ascii(string text) => Encoding.ASCII.GetBytes(text);
+    private static byte[] Ascii(string text) => Encoding.Latin1.GetBytes(text);
 
     private static byte[] Join(byte[] first, byte[] second)
     {
@@ -486,6 +495,7 @@ internal static class NetworkTransportSelfTest
             "raw-deflate" => new DeflateStream(output, CompressionLevel.Fastest, leaveOpen: true),
             "deflate" or "x-deflate" => new ZLibStream(output, CompressionLevel.Fastest, leaveOpen: true),
             "br" => new BrotliStream(output, CompressionLevel.Fastest, leaveOpen: true),
+            "zstd" => new ZstandardStream(output, CompressionLevel.Fastest, leaveOpen: true),
             _ => throw new ArgumentException("Unknown fixture compression."),
         })
             encoder.Write(body);

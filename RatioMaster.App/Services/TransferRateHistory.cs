@@ -1,10 +1,10 @@
 namespace RatioMaster.Services;
 
-using System;
-
 /// <summary>Samples rates from monotonic byte counters and elapsed time without adding a timer.</summary>
 internal sealed class TransferRateHistory(int capacity)
 {
+    /// <summary>One point per second. The session's timer often comes a few milliseconds early: that second counts too.</summary>
+    private const double MinimumSeconds = 0.9;
     private readonly double[] values = new double[capacity];
     private long previousBytes;
     private double previousSeconds;
@@ -26,7 +26,7 @@ internal sealed class TransferRateHistory(int capacity)
             return true;
         }
         double elapsed = seconds - previousSeconds;
-        if (elapsed < 1) return false;
+        if (elapsed < MinimumSeconds) return false;
         Array.Copy(values, 1, values, 0, values.Length - 1);
         values[^1] = (bytes - previousBytes) / elapsed;
         previousBytes = bytes;

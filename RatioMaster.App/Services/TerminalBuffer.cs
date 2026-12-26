@@ -1,7 +1,5 @@
 namespace RatioMaster.Services;
 
-using System;
-using System.Collections.Generic;
 using System.Text;
 
 /// <summary>Bounds both queued messages and displayed text before the UI processes a batch.</summary>
@@ -15,7 +13,7 @@ internal sealed class TerminalBuffer
 
     internal bool Enqueue(string message)
     {
-        if (message.Length > Capacity) message = message[..(Capacity - 16)] + "… (truncated)\n";
+        if (message.Length > Capacity) message = message[..(Capacity - 2)] + "…\n";
         lock (sync)
         {
             while (pending.Count > 0 && pendingCharacters + message.Length > Capacity)

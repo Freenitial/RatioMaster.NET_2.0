@@ -1,6 +1,5 @@
 // Android foreground-service integration, compiled only for the Android target.
 #if ANDROID
-using System;
 using Android.App;
 using Android.Content;
 using Android.OS;
@@ -73,7 +72,7 @@ internal sealed class RatioForegroundService : Service
         try
         {
             EnsureChannel(context);
-            if (foreground) NotificationManagerCompat.From(context).Notify(NotificationId, BuildNotification(context));
+            if (foreground) NotificationManagerCompat.From(context)?.Notify(NotificationId, BuildNotification(context));
         }
         catch (Exception exception)
         {

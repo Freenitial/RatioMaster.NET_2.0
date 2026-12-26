@@ -30,9 +30,14 @@ class XEvent(ctypes.Union):
                 ("map", XMapEvent), ("padding", ctypes.c_long * 24)]
 
 
+PR_SET_CHILD_SUBREAPER = 36
+
+
 def stop_group(process):
+    """End a process and the ones it started, and return once they are all gone."""
     if process is None:
         return
+    deadline = time.monotonic() + 15
     try:
         os.killpg(process.pid, signal.SIGTERM)
     except ProcessLookupError:
@@ -43,11 +48,24 @@ def stop_group(process):
         os.killpg(process.pid, signal.SIGKILL)
         process.wait(timeout=10)
 
+    # The AppImage runtime ends at once, but the application still saves its session beside the AppImage.
+    while True:
+        try:
+            if os.waitpid(-process.pid, os.WNOHANG)[0] == 0:
+                if time.monotonic() > deadline:
+                    os.killpg(process.pid, signal.SIGKILL)
+                time.sleep(0.05)
+        except (ChildProcessError, ProcessLookupError):
+            return
+
 
 def main():
     if len(sys.argv) != 2:
         raise SystemExit("Usage: Test_LinuxWindow.py path/to/application.AppImage")
     image = Path(sys.argv[1]).resolve(strict=True)
+
+    # Processes whose parent has ended become children of this one, which can then wait for them.
+    ctypes.CDLL(None).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0)
     xlib = ctypes.CDLL("libX11.so.6")
     xlib.XOpenDisplay.argtypes = [ctypes.c_char_p]
     xlib.XOpenDisplay.restype = ctypes.c_void_p

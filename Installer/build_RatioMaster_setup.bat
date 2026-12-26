@@ -270,6 +270,9 @@ function Invoke-Stage([string]$exe, [object[]]$argList, [int]$from, [int]$to, [s
     $info.CreateNoWindow = $true
     $info.RedirectStandardOutput = $true
     $info.RedirectStandardError = $true
+    # dotnet and winget write UTF-8; the captured output includes paths that may hold accents.
+    $info.StandardOutputEncoding = New-Object System.Text.UTF8Encoding($false)
+    $info.StandardErrorEncoding = $info.StandardOutputEncoding
     $process = $null
     try {
         $process = [System.Diagnostics.Process]::Start($info)

@@ -1,19 +1,20 @@
 namespace RatioMaster.BitTorrent;
 
-using System;
-using System.Globalization;
-using System.IO;
-using System.Security.Cryptography;
 using System.Text;
 using RatioMaster.Localization;
 
-/// <summary>Strict, bounded metainfo decoding with exact source offsets for the info hashes.</summary>
+/// <summary>
+/// Bounded metainfo decoding with the exact source offsets the info hashes need. As lenient as libtorrent about what
+/// old or careless tools write (unsorted or repeated keys, leading zeros, bytes after the end): such torrents work
+/// in every client, and the info hash is computed from the original bytes whatever their order.
+/// </summary>
 internal sealed class TorrentBencodeReader
 {
     internal const int MaxMetainfoBytes = 64 * 1024 * 1024;
-    internal const int MaxDepth = 64;
-    internal const int MaxNodes = 262144;
-    private const int MaxKeyBytes = 4096;
+
+    // libtorrent load_torrent_limits: max_decode_depth and max_decode_tokens, enough for hundreds of thousands of files.
+    internal const int MaxDepth = 100;
+    internal const int MaxNodes = 3000000;
 
     private readonly byte[] source;
     private int position;
@@ -23,54 +24,25 @@ internal sealed class TorrentBencodeReader
 
     private TorrentBencodeReader(byte[] source) => this.source = source;
 
-    /// <summary>Parses metainfo and returns the exact info dictionary bytes with their v1 and v2 hashes.</summary>
-    internal static ValueDictionary Read(Stream stream, out byte[] sha1, out byte[] sha256, out byte[] infoBytes)
+    /// <summary>Decodes a .torrent file; <paramref name="info"/> receives its info dictionary exactly as written.</summary>
+    internal static ValueDictionary Read(byte[] source, out ReadOnlyMemory<byte> info)
     {
-        ArgumentNullException.ThrowIfNull(stream);
-        using MemoryStream buffer = new();
-        byte[] chunk = new byte[8192];
-        while (buffer.Length < MaxMetainfoBytes)
+        if (source.Length > MaxMetainfoBytes) throw new TorrentException(Strings.TorrentMetainfoTooLarge);
+        TorrentBencodeReader reader = new(source);
+        if (reader.ReadValue(0) is not ValueDictionary root || reader.infoStart < 0 || root["info"] is not ValueDictionary)
         {
-            int count = stream.Read(chunk, 0, (int)Math.Min(chunk.Length, MaxMetainfoBytes - buffer.Length));
-            if (count == 0)
-            {
-                break;
-            }
-
-            buffer.Write(chunk, 0, count);
+            throw new TorrentException(Strings.TorrentInfoDictionaryMissingInvalid);
         }
 
-        if (buffer.Length == MaxMetainfoBytes && stream.ReadByte() != -1)
-        {
-            throw Error(Strings.TorrentMetainfoTooLarge);
-        }
-
-        TorrentBencodeReader reader = new(buffer.ToArray());
-        IBEncodeValue value = reader.ReadValue(0);
-        if (value is not ValueDictionary root || reader.position != reader.source.Length)
-        {
-            throw Error(Strings.TorrentMetainfoDictionaryWithoutTrailingBytes);
-        }
-
-        if (reader.infoStart < 0 || root["info"] is not ValueDictionary)
-        {
-            throw Error(Strings.TorrentInfoDictionaryMissingInvalid);
-        }
-
-        ReadOnlySpan<byte> info = reader.source.AsSpan(reader.infoStart, reader.infoLength);
-        infoBytes = info.ToArray();
-        sha1 = SHA1.HashData(info);
-        sha256 = SHA256.HashData(info);
+        // A copy: a session keeps the info dictionary, not the piece layers and the rest of the file.
+        info = source.AsMemory(reader.infoStart, reader.infoLength).ToArray();
         return root;
     }
 
     private IBEncodeValue ReadValue(int depth)
     {
         CountNode();
-        if (depth > MaxDepth)
-        {
-            throw Error(Strings.TorrentBencodingNestingExceedsDepthLimit);
-        }
+        if (depth > MaxDepth) throw new TorrentException(Strings.TorrentBencodingNestingExceedsDepthLimit);
 
         byte token = Peek();
         switch (token)
@@ -91,7 +63,7 @@ internal sealed class TorrentBencodeReader
                 return ReadInteger();
             default:
                 (int start, int length) = ReadStringRange();
-                return new ValueString(Encoding.Latin1.GetString(source, start, length));
+                return new ValueString(source.AsSpan(start, length).ToArray());
         }
     }
 
@@ -99,111 +71,67 @@ internal sealed class TorrentBencodeReader
     {
         position++;
         ValueDictionary dictionary = new();
-        int previousStart = 0;
-        int previousLength = 0;
-        bool hasPrevious = false;
         while (Peek() != (byte)'e')
         {
             CountNode();
             (int start, int length) = ReadStringRange();
-            if (length > MaxKeyBytes)
-            {
-                throw Error(Strings.TorrentDictionaryKeyTooLong);
-            }
-
-            if (hasPrevious && source.AsSpan(previousStart, previousLength)
-                    .SequenceCompareTo(source.AsSpan(start, length)) >= 0)
-            {
-                throw Error(Strings.TorrentDictionaryKeysUniqueSortedRaw);
-            }
-
-            string key = Encoding.Latin1.GetString(source, start, length);
+            string key = KeyText(source.AsSpan(start, length));
             int valueStart = position;
             IBEncodeValue value = ReadValue(depth + 1);
-            dictionary.Add(key, value);
-            if (depth == 0 && key == "info")
+            if (depth == 0 && infoStart < 0 && key == "info")
             {
                 infoStart = valueStart;
                 infoLength = position - valueStart;
             }
 
-            previousStart = start;
-            previousLength = length;
-            hasPrevious = true;
+            dictionary.Add(key, value);
         }
 
         position++;
         return dictionary;
     }
 
+    /// <summary>The keys repeated for every file of a torrent share one string.</summary>
+    private static string KeyText(ReadOnlySpan<byte> key) =>
+        key.SequenceEqual("length"u8) ? "length"
+        : key.SequenceEqual("path"u8) ? "path"
+        : key.SequenceEqual("path.utf-8"u8) ? "path.utf-8"
+        : key.SequenceEqual("attr"u8) ? "attr"
+        : key.SequenceEqual("pieces root"u8) ? "pieces root"
+        : Encoding.Latin1.GetString(key);
+
     private ValueNumber ReadInteger()
     {
-        position++;
-        int start = position;
-        bool negative = Peek() == (byte)'-';
-        if (negative)
-        {
-            position++;
-        }
-
-        int digitsStart = position;
+        int start = ++position;
+        if (Peek() == (byte)'-') position++;
+        int digits = position;
         while (Peek() != (byte)'e')
         {
-            byte digit = source[position];
-            if (digit < (byte)'0' || digit > (byte)'9' || position - digitsStart >= 19)
-            {
-                throw Error(Strings.TorrentInvalidOversizedBencodedInteger);
-            }
-
+            if (!char.IsAsciiDigit((char)source[position])) throw new TorrentException(Strings.TorrentInvalidOversizedBencodedInteger);
             position++;
         }
 
-        int digits = position - digitsStart;
-        if (digits == 0 || (source[digitsStart] == (byte)'0' && (digits != 1 || negative)))
-        {
-            throw Error(Strings.TorrentBencodedIntegersUseCanonicalDecimal);
-        }
-
-        string text = Encoding.ASCII.GetString(source, start, position - start);
-        if (!long.TryParse(text, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out _))
-        {
-            throw Error(Strings.TorrentIntegerOutOfRange);
-        }
-
-        position++;
-        return new ValueNumber { String = text };
+        if (position == digits) throw new TorrentException(Strings.TorrentInvalidOversizedBencodedInteger);
+        return new ValueNumber { String = Encoding.ASCII.GetString(source, start, position++ - start) };
     }
 
     private (int Start, int Length) ReadStringRange()
     {
-        byte first = Peek();
         int digits = 0;
         int length = 0;
         while (Peek() != (byte)':')
         {
             byte digit = source[position++];
-            if (digit < (byte)'0' || digit > (byte)'9' || ++digits > 8)
-            {
-                throw Error(Strings.TorrentInvalidBencodedStringLength);
-            }
+            if (digit < (byte)'0' || digit > (byte)'9' || ++digits > 8) throw new TorrentException(Strings.TorrentInvalidBencodedStringLength);
 
             length = length * 10 + digit - (byte)'0';
-            if (length > MaxMetainfoBytes)
-            {
-                throw Error(Strings.TorrentBencodedStringExceedsMetainfoSize);
-            }
+            if (length > MaxMetainfoBytes) throw new TorrentException(Strings.TorrentBencodedStringExceedsMetainfoSize);
         }
 
-        if (digits == 0 || (digits > 1 && first == (byte)'0'))
-        {
-            throw Error(Strings.TorrentBencodedStringsUseCanonicalDecimal);
-        }
+        if (digits == 0) throw new TorrentException(Strings.TorrentInvalidBencodedStringLength);
 
         position++;
-        if (length > source.Length - position)
-        {
-            throw Error(Strings.TorrentTruncatedBencodedString);
-        }
+        if (length > source.Length - position) throw new TorrentException(Strings.TorrentTruncatedBencodedString);
 
         int start = position;
         position += length;
@@ -212,21 +140,13 @@ internal sealed class TorrentBencodeReader
 
     private byte Peek()
     {
-        if (position == source.Length)
-        {
-            throw Error(Strings.TorrentUnexpectedEndBencodedData);
-        }
+        if (position == source.Length) throw new TorrentException(Strings.TorrentUnexpectedEndBencodedData);
 
         return source[position];
     }
 
     private void CountNode()
     {
-        if (++nodes > MaxNodes)
-        {
-            throw Error(Strings.TorrentBencodingExceedsNodeLimit);
-        }
+        if (++nodes > MaxNodes) throw new TorrentException(Strings.TorrentBencodingExceedsNodeLimit);
     }
-
-    private static TorrentException Error(string message) => new IncompleteTorrentData(message);
 }

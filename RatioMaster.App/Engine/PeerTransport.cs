@@ -1,10 +1,5 @@
 namespace RatioMaster.Engine;
 
-using System;
-using System.IO;
-using System.Threading;
-using System.Threading.Tasks;
-
 /// <summary>RC4 keystream as used by BitTorrent message stream encryption (MSE/PE).</summary>
 internal sealed class Rc4
 {

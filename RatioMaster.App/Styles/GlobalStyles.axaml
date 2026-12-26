@@ -120,6 +120,12 @@
     <Setter Property="BorderBrush" Value="{DynamicResource DarkBorderFaintBrush}"/>
   </Style>
 
+  <!-- Buttons of the dialogs: a label too long for a phone goes on a second line. -->
+  <Style Selector="WrapPanel > Button /template/ ContentPresenter#PART_ContentPresenter">
+    <Setter Property="TextWrapping" Value="Wrap"/>
+    <Setter Property="TextAlignment" Value="Center"/>
+  </Style>
+
   <!-- Primary (START) -->
   <Style Selector="Button.accent">
     <Setter Property="Background" Value="{DynamicResource AccentPrimaryDeepBrush}"/>
@@ -216,10 +222,11 @@
   <Style Selector="Button.tab.finished /template/ ContentPresenter#PART_ContentPresenter">
     <Setter Property="Background" Value="#1E5638"/>
   </Style>
+  <!-- A pause can last all night: the tab pulses when it starts, then keeps its colour without using the processor. -->
   <Style Selector="Button.tab.paused /template/ ContentPresenter#PART_ContentPresenter">
     <Setter Property="Background" Value="#80691E"/>
     <Style.Animations>
-      <Animation Duration="0:0:1.2" IterationCount="INFINITE" PlaybackDirection="Alternate" Easing="SineEaseInOut">
+      <Animation Duration="0:0:1.2" IterationCount="10" PlaybackDirection="Alternate" Easing="SineEaseInOut">
         <KeyFrame Cue="0%"><Setter Property="Background" Value="#3A3010"/></KeyFrame>
         <KeyFrame Cue="100%"><Setter Property="Background" Value="#897024"/></KeyFrame>
       </Animation>

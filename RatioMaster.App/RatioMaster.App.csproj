@@ -43,12 +43,12 @@
     <RootNamespace>RatioMaster</RootNamespace>
     <AssemblyName>RatioMaster.NET</AssemblyName>
     <AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
-    <AvaloniaVersion>12.1.4</AvaloniaVersion>
+    <AvaloniaVersion>12.1.6</AvaloniaVersion>
     <UseWindowsForms>false</UseWindowsForms>
     <UseWPF>false</UseWPF>
     <IsAotCompatible>true</IsAotCompatible>
     <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
-    <Version>2.3.0</Version>
+    <Version>2.4.0</Version>
     <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
   </PropertyGroup>
 
@@ -65,7 +65,7 @@
   <PropertyGroup Condition="'$(IncludeAndroid)' == 'true'">
     <Nullable>enable</Nullable>
     <ApplicationId>net.ratiomaster.app</ApplicationId>
-    <ApplicationVersion>20300</ApplicationVersion>
+    <ApplicationVersion>20400</ApplicationVersion>
     <ApplicationDisplayVersion>$(Version)</ApplicationDisplayVersion>
     <SupportedOSPlatformVersion>24</SupportedOSPlatformVersion>
     <AndroidPackageFormat>apk</AndroidPackageFormat>
@@ -87,17 +87,16 @@
     <DebugSymbols>false</DebugSymbols>
     <Optimize>true</Optimize>
     <OptimizationPreference>Size</OptimizationPreference>
-    <IlcOptimizationPreference>Size</IlcOptimizationPreference>
-    <IlcGenerateStackTraceData>false</IlcGenerateStackTraceData>
   </PropertyGroup>
 
   <!-- Native AOT and static graphics produce one Windows executable without library extraction. -->
   <PropertyGroup Condition="'$(Configuration)' == 'Release' AND '$(UseStaticSkia)' == 'true'">
     <BuiltInComInteropSupport>false</BuiltInComInteropSupport>
-    <StaticExecutable>true</StaticExecutable>
   </PropertyGroup>
 
   <ItemGroup>
+    <!-- Decompression reports truncated tracker responses instead of returning what precedes the cut. -->
+    <RuntimeHostConfigurationOption Include="System.IO.Compression.UseStrictValidation" Value="true" />
     <AvaloniaResource Include="Assets\**" />
     <EmbeddedResource Include="..\CHANGELOG.md" LogicalName="RatioMaster.CHANGELOG.md" />
     <!-- Interface translations: one flat JSON object per language, loaded on demand (no satellite assemblies). -->
@@ -148,7 +147,7 @@
     <OptrisStaticGraphicsInjectRuntimeGuard>false</OptrisStaticGraphicsInjectRuntimeGuard>
   </PropertyGroup>
   <ItemGroup Condition="'$(UseStaticSkia)' == 'true'">
-    <PackageReference Include="Optris.StaticGraphics.Avalonia.Software" Version="3.119.4.1" GeneratePathProperty="true" />
+    <PackageReference Include="Optris.StaticGraphics.Avalonia.Software" Version="3.119.4.3" GeneratePathProperty="true" />
   </ItemGroup>
 
   <Target Name="ValidateWindowsStaticGraphics" BeforeTargets="LinkNative"

@@ -1,6 +1,5 @@
 namespace RatioMaster.Services;
 
-using System.Collections.Generic;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -67,8 +66,7 @@ internal sealed class TabState
 
     public string TorrentFilePath { get; set; } = string.Empty;
 
-    // Real re-openable path to reload the metadata from (== TorrentFilePath on desktop; a private cache copy
-    // on Android, where TorrentFilePath holds only the display name). Empty when no torrent is loaded.
+    /// <summary>The private copy the torrent is loaded from again, or its original path without one; empty when no torrent is loaded.</summary>
     public string TorrentSourcePath { get; set; } = string.Empty;
 
     public string LastDirectory { get; set; } = string.Empty;
@@ -79,8 +77,6 @@ internal sealed class TabState
 
     public string UploadSpeed { get; set; } = "100";
 
-    // Smooth speed curves are configured independently for each direction.
-    // Missing JSON properties use these defaults; unmapped properties are ignored.
     public bool RandomUpload { get; set; } = true;
 
     public string DownloadSpeed { get; set; } = "0";
@@ -162,6 +158,6 @@ internal sealed class WindowPlacement
 
 [JsonSourceGenerationOptions(WriteIndented = true, UnmappedMemberHandling = JsonUnmappedMemberHandling.Skip)]
 [JsonSerializable(typeof(SessionData))]
-internal partial class AppJsonContext : JsonSerializerContext
+internal sealed partial class AppJsonContext : JsonSerializerContext
 {
 }

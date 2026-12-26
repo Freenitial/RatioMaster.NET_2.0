@@ -1,6 +1,5 @@
 namespace RatioMaster.Engine;
 
-using System.Collections.Generic;
 using RatioMaster.Models;
 
 /// <summary>Immutable snapshot of everything the engine needs to start a session.</summary>
@@ -11,8 +10,6 @@ internal sealed class SessionConfig
     internal required ProxyConfig Proxy { get; init; }
 
     internal required string Tracker { get; init; }
-
-    internal required string HashHex { get; init; }
 
     internal required byte[] InfoHash { get; init; }
 
@@ -63,7 +60,7 @@ internal sealed class EngineStats
 {
     internal bool IsActive { get; init; }
     internal double SampleElapsedSeconds { get; init; }
-    internal EngineAlert AlertLevel { get; init; }
+    internal AlertLevel AlertLevel { get; init; }
     internal string AlertMessage { get; init; } = string.Empty;
 
     /// <summary>Cumulative bytes uploaded across sessions of this torrent.</summary>

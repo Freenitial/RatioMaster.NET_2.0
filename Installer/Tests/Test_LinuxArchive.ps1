@@ -2,6 +2,9 @@ $ErrorActionPreference = 'Stop'
 $scratch = Join-Path ([IO.Path]::GetTempPath()) ('ratiomaster-archive-test-' + [guid]::NewGuid().ToString('N'))
 $publish = Join-Path $scratch ('publish space-' + [char]0x00E9)
 $archive = Join-Path $scratch 'linux package.tar.gz'
+
+# The tar of Windows: the one of Git, first in the PATH of Git Bash, takes "C:" for the name of a computer.
+$tar = Join-Path $env:SystemRoot 'System32\tar.exe'
 $extracted = Join-Path $scratch 'extracted'
 try {
     New-Item -ItemType Directory -Path $publish, $extracted | Out-Null
@@ -23,7 +26,7 @@ try {
     [IO.File]::WriteAllText((Join-Path $publish 'ratiomaster.session'), 'fixture data')
     [IO.File]::WriteAllText((Join-Path $publish 'ratiomaster.session.bak'), 'fixture backup')
     & (Join-Path $PSScriptRoot '../Scripts/New_LinuxArchive.ps1') -PublishDirectory $publish -ArchivePath $archive
-    $listing = (& tar.exe -tvf $archive | Out-String)
+    $listing = (& $tar -tvf $archive | Out-String)
     if ($LASTEXITCODE -ne 0 -or $listing -notmatch '(?m)^-rwxr-xr-x\s+.*RatioMaster\.NET\r?$' -or
         $listing -notmatch '(?m)^-rwxr-xr-x\s+.*createdump\r?$') {
         throw 'The Linux apphost does not have mode 0755 in the archive.'
@@ -31,7 +34,7 @@ try {
     if ($listing -match '\.session') {
         throw 'The Linux archive contains session data.'
     }
-    & tar.exe -xf $archive -C $extracted
+    & $tar -xf $archive -C $extracted
     if ($LASTEXITCODE -ne 0) {
         throw 'The Linux archive could not be extracted.'
     }

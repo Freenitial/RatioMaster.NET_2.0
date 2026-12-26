@@ -1,31 +1,31 @@
 namespace RatioMaster.Engine;
 
-using System.Collections.Generic;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 
 internal static class NetInfo
 {
-    /// <summary>First IPv4 address of this machine, computed at runtime (never hardcoded).</summary>
+    // Two root name servers: public addresses that never change, only used to ask the system for a route.
+    private static readonly IPAddress PublicIPv4 = IPAddress.Parse("198.41.0.4");
+    private static readonly IPAddress PublicIPv6 = IPAddress.Parse("2001:503:ba3e::2:30");
+
+    /// <summary>
+    /// The address other machines of the local network reach this one at: that of the interface carrying Internet
+    /// traffic, rather than the first one found, often a virtual adapter. Without a route, any active interface.
+    /// </summary>
     internal static string GetLocalIp()
     {
+        if (SourceAddress(PublicIPv4) is { } routed && !IPAddress.IsLoopback(routed)) return routed.ToString();
         try
         {
-            foreach (IPAddress address in NetworkInterface.GetAllNetworkInterfaces()
+            IPAddress? address = NetworkInterface.GetAllNetworkInterfaces()
                 .Where(n => n.OperationalStatus == OperationalStatus.Up)
-                .SelectMany(n => n.GetIPProperties().UnicastAddresses).Select(a => a.Address))
-            {
-                if (address.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(address))
-                {
-                    return address.ToString();
-                }
-            }
+                .SelectMany(n => n.GetIPProperties().UnicastAddresses).Select(a => a.Address)
+                .FirstOrDefault(a => a.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(a));
+            if (address is not null) return address.ToString();
         }
-        catch
-        {
-            // fall through
-        }
+        catch (Exception error) when (error is NetworkInformationException or PlatformNotSupportedException) { }
 
         return "127.0.0.1";
     }
@@ -52,25 +52,19 @@ internal static class NetInfo
     }
 
     /// <summary>The source address the system would use for public traffic, when it is itself public (Transmission 4.1).</summary>
-    internal static IReadOnlyList<IPAddress> GetGlobalSourceAddresses()
+    internal static IReadOnlyList<IPAddress> GetGlobalSourceAddresses() =>
+        new[] { SourceAddress(PublicIPv4), SourceAddress(PublicIPv6) }.OfType<IPAddress>().Where(IsGlobal).ToArray();
+
+    /// <summary>Connecting a UDP socket only selects a route and its source address; no packet is sent.</summary>
+    private static IPAddress? SourceAddress(IPAddress destination)
     {
-        List<IPAddress> result = [];
-        foreach ((AddressFamily family, IPAddress probe) in new[]
+        try
         {
-            (AddressFamily.InterNetwork, IPAddress.Parse("198.41.0.4")),
-            (AddressFamily.InterNetworkV6, IPAddress.Parse("2001:503:ba3e::2:30")),
-        })
-        {
-            try
-            {
-                // Connecting a UDP socket only selects a route; no packet is sent.
-                using Socket socket = new(family, SocketType.Dgram, ProtocolType.Udp);
-                socket.Connect(new IPEndPoint(probe, 53));
-                if (socket.LocalEndPoint is IPEndPoint local && IsGlobal(local.Address)) result.Add(local.Address);
-            }
-            catch (SocketException) { }
+            using Socket socket = new(destination.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
+            socket.Connect(new IPEndPoint(destination, 53));
+            return (socket.LocalEndPoint as IPEndPoint)?.Address;
         }
-        return result;
+        catch (SocketException) { return null; }
     }
 
     /// <summary>

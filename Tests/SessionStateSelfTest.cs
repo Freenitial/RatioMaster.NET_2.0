@@ -1,11 +1,8 @@
 #if DEBUG
 namespace RatioMaster;
 
-using System.Net;
-using System.Net.Sockets;
 using System.Text;
 using RatioMaster.Engine;
-using RatioMaster.Services;
 using RatioMaster.Models;
 
 /// <summary>Local tracker checks for manual pause and automatic leecher gating.</summary>
@@ -13,36 +10,16 @@ internal static class SessionStateSelfTest
 {
     internal static async Task<bool> RunAsync()
     {
-        using CancellationTokenSource done = new();
-        TcpListener tracker = new(IPAddress.Loopback, 0);
-        tracker.Start();
-        int port = ((IPEndPoint)tracker.LocalEndpoint).Port;
         int leechers = 0, requests = 0, failStopped = 0, rejectAnnounces = 0;
-        Task server = Task.Run(async () =>
+        await using TrackerFixture tracker = new(line =>
         {
-            try
-            {
-                while (!done.IsCancellationRequested)
-                {
-                    using TcpClient peer = await tracker.AcceptTcpClientAsync(done.Token);
-                    using NetworkStream stream = peer.GetStream();
-                    using StreamReader reader = new(stream, Encoding.ASCII, leaveOpen: true);
-                    string? line = await reader.ReadLineAsync(done.Token);
-                    while (await reader.ReadLineAsync(done.Token) is { Length: > 0 }) { }
-                    Interlocked.Increment(ref requests);
-                    byte[] body = Encoding.ASCII.GetBytes($"d8:completei4e10:incompletei{Volatile.Read(ref leechers)}e8:intervali120e12:min intervali0e5:peers0:e");
-                    if (Volatile.Read(ref rejectAnnounces) != 0
-                        || (Volatile.Read(ref failStopped) != 0 && line?.Contains("event=stopped") == true))
-                        body = Encoding.ASCII.GetBytes("d14:failure reason8:rejectede");
-                    byte[] headers = Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Length: {body.Length}\r\nConnection: close\r\n\r\n");
-                    await stream.WriteAsync(headers, done.Token);
-                    await stream.WriteAsync(body, done.Token);
-                }
-            }
-            catch (OperationCanceledException) { }
-            catch (SocketException) when (done.IsCancellationRequested) { }
+            Interlocked.Increment(ref requests);
+            bool refused = Volatile.Read(ref rejectAnnounces) != 0
+                || (Volatile.Read(ref failStopped) != 0 && line.Contains("event=stopped", StringComparison.Ordinal));
+            return Encoding.ASCII.GetBytes(refused ? "d14:failure reason8:rejectede"
+                : $"d8:completei4e10:incompletei{Volatile.Read(ref leechers)}e8:intervali120e12:min intervali0e5:peers0:e");
         });
-        RatioEngine engine = new(new Host());
+        RatioEngine engine = new(new TestHost { RequestScrape = true, UploadRateBytes = 4096 });
         bool ok = true;
         void Check(bool condition, string name) { Console.WriteLine($"  [{(condition ? "PASS" : "FAIL")}] {name}"); ok &= condition; }
         try
@@ -50,12 +27,12 @@ internal static class SessionStateSelfTest
             SessionConfig configuration = new()
             {
                 Client = ClientCatalog.Create("qBittorrent", "5.1.0"), Proxy = new(),
-                Tracker = $"http://127.0.0.1:{port}/announce", HashHex = new string('0', 40), InfoHash = new byte[20],
+                Tracker = $"http://127.0.0.1:{tracker.Port}/announce", InfoHash = new byte[20],
                 TotalLength = 1024 * 1024, FinishedPercent = 100, Interval = 120, Port = "43210",
                 Key = "ABC12345", PeerID = "-qB5100-testpause001", NumWant = "20",
             };
             engine.Start(configuration);
-            await WaitStats(engine, s => s.UploadPausedNoLeechers);
+            await WaitStats(engine, s => s is { UploadPausedNoLeechers: true, IsAnnouncing: false });
             Check(engine.GetStats().Uploaded == 0, "zero leechers pauses upload");
             int before = requests;
             engine.Resume();
@@ -88,7 +65,7 @@ internal static class SessionStateSelfTest
             foreach (bool failure in new[] { false, true })
             {
                 Volatile.Write(ref failStopped, failure ? 1 : 0);
-                RatioEngine goal = new(new Host { StopWhen = "When uploaded >", StopValue = "0" });
+                RatioEngine goal = new(new TestHost { RequestScrape = true, UploadRateBytes = 4096, StopCondition = new(StopCondition.UploadAbove, 0) });
                 TaskCompletionSource ended = new(TaskCreationOptions.RunContinuationsAsynchronously);
                 goal.Stopped += _ => ended.TrySetResult();
                 goal.Start(configuration);
@@ -97,7 +74,7 @@ internal static class SessionStateSelfTest
                 Check(goal.FinishedSuccessfully == !failure, failure ? "rejected final announce cannot turn a tab green" : "reached objective and accepted final announce mark success");
             }
             Volatile.Write(ref rejectAnnounces, 1);
-            RatioEngine rejected = new(new Host());
+            RatioEngine rejected = new(new TestHost { RequestScrape = true, UploadRateBytes = 4096 });
             TaskCompletionSource rejectionStopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
             rejected.Stopped += _ => rejectionStopped.TrySetResult();
             before = requests;
@@ -112,7 +89,7 @@ internal static class SessionStateSelfTest
             finally { await rejected.StopAsync(); }
         }
         catch (Exception ex) { Check(false, ex.ToString()); }
-        finally { await engine.StopAsync(); done.Cancel(); tracker.Stop(); await server; }
+        finally { await engine.StopAsync(); }
         return ok;
     }
 
@@ -123,19 +100,6 @@ internal static class SessionStateSelfTest
         engine.Stats += OnStats;
         try { OnStats(engine.GetStats()); await signal.Task.WaitAsync(TimeSpan.FromSeconds(5)); }
         finally { engine.Stats -= OnStats; }
-    }
-    private sealed class Host : IEngineHost
-    {
-        public bool UseTcpListener => false;
-        public bool RequestScrape => true;
-        public long UploadRateBytes => 4096;
-        public long DownloadRateBytes => 0;
-        public bool RandomUploadEnabled => false;
-        public bool RandomDownloadEnabled => false;
-        public string StopWhen { get; init; } = "Never";
-        public string StopValue { get; init; } = "";
-        public StopConditionSettings StopCondition => new(SessionSettings.ParseStopCondition(StopWhen), StopValue);
-        public void ApplyAlert(EngineAlert level, string message) { }
     }
 }
 #endif

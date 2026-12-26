@@ -1,14 +1,13 @@
 // Android entry point, compiled only for the Android target.
 #if ANDROID
-using System;
 using System.Runtime.Versioning;
-using System.Threading.Tasks;
 using Android.App;
 using Android.Content;
 using Android.Content.PM;
 using Android.OS;
 using Android.Runtime;
 using Android.Window;
+using AndroidX.Core.View;
 using Avalonia;
 using Avalonia.Android;
 using RatioMaster.Services;
@@ -61,7 +60,7 @@ public class MainActivity : AvaloniaMainActivity, ILocalNetworkPermission
         // Forward inset changes, including rotation, without consuming the system's insets.
         if (Window?.DecorView is { } decor)
         {
-            AndroidX.Core.View.ViewCompat.SetOnApplyWindowInsetsListener(decor, new SafeAreaInsetsListener());
+            ViewCompat.SetOnApplyWindowInsetsListener(decor, new SafeAreaInsetsListener());
         }
 
         ForegroundSessionBridge.Attach(this);
@@ -233,28 +232,18 @@ public class MainActivity : AvaloniaMainActivity, ILocalNetworkPermission
     }
 }
 
-/// <summary>Reads the live safe-area insets via AndroidX <c>WindowInsetsCompat</c> (all API levels) and
-/// forwards them to the shared view WITHOUT consuming them. Two sets: system-bars ∪ cutout (status + nav +
-/// notch, per-edge union) and the mandatory home-gesture zone (see <see cref="RatioMaster.Services.MobileInsets"/>).</summary>
-internal sealed class SafeAreaInsetsListener : Java.Lang.Object, AndroidX.Core.View.IOnApplyWindowInsetsListener
+/// <summary>Passes the insets of the system to <see cref="MobileInsets"/> without consuming them: Android still uses them itself.</summary>
+internal sealed class SafeAreaInsetsListener : Java.Lang.Object, IOnApplyWindowInsetsListener
 {
-    // Signature matches the AndroidX interface's nullable annotations (both params nullable) — the framework
-    // only ever passes non-null here, but declaring them nullable silences the override-nullability warnings.
-    public AndroidX.Core.View.WindowInsetsCompat? OnApplyWindowInsets(Android.Views.View? v, AndroidX.Core.View.WindowInsetsCompat? insets)
+    public WindowInsetsCompat? OnApplyWindowInsets(Android.Views.View? view, WindowInsetsCompat? insets)
     {
-        if (insets is null)
-        {
-            return insets;
-        }
-
-        int bars = AndroidX.Core.View.WindowInsetsCompat.Type.SystemBars() | AndroidX.Core.View.WindowInsetsCompat.Type.DisplayCutout();
-        AndroidX.Core.Graphics.Insets i = insets.GetInsets(bars)!;
-        RatioMaster.Services.MobileInsets.Physical = new Avalonia.Thickness(i.Left, i.Top, i.Right, i.Bottom);
-        AndroidX.Core.Graphics.Insets g = insets.GetInsets(AndroidX.Core.View.WindowInsetsCompat.Type.SystemGestures())!;
-        RatioMaster.Services.MobileInsets.GesturesPhysical = new Avalonia.Thickness(g.Left, g.Top, g.Right, g.Bottom);
-        AndroidX.Core.Graphics.Insets m = insets.GetInsets(AndroidX.Core.View.WindowInsetsCompat.Type.MandatorySystemGestures())!;
-        RatioMaster.Services.MobileInsets.MandatoryPhysical = new Avalonia.Thickness(m.Left, m.Top, m.Right, m.Bottom);
-        return insets; // pass through unconsumed — leave the OS's own positioning intact
+        if (insets is null) return insets;
+        Avalonia.Thickness Read(int types) => insets.GetInsets(types) is { } area ? new(area.Left, area.Top, area.Right, area.Bottom) : default;
+        MobileInsets.Update(
+            bars: Read(WindowInsetsCompat.Type.SystemBars() | WindowInsetsCompat.Type.DisplayCutout()),
+            gestures: Read(WindowInsetsCompat.Type.SystemGestures()),
+            mandatoryGestures: Read(WindowInsetsCompat.Type.MandatorySystemGestures()));
+        return insets;
     }
 }
 #endif

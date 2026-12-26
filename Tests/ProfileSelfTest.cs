@@ -1,14 +1,9 @@
 #if DEBUG
 namespace RatioMaster;
 
-using System;
-using System.Collections.Generic;
-using System.IO;
-using System.Linq;
 using System.Net;
 using System.Text;
 using System.Text.Json;
-using System.Threading.Tasks;
 using RatioMaster.Engine;
 using RatioMaster.Models;
 using RatioMaster.Services;
@@ -44,18 +39,18 @@ internal static class ProfileSelfTest
 
     private static readonly string[] ExpectedCatalogue =
     [
-        "qBittorrent 5.2.4", "qBittorrent 5.2.3", "qBittorrent 5.1.4", "qBittorrent 5.1.0", "qBittorrent 5.0.3",
-        "qBittorrent 4.6.7", "qBittorrent 4.6.5", "uTorrent 3.6.0", "Transmission 4.1.3", "Transmission 4.0.6",
+        "qBittorrent 5.3.1", "qBittorrent 5.2.4", "qBittorrent 5.2.3", "qBittorrent 5.1.4", "qBittorrent 5.1.0", "qBittorrent 5.0.3",
+        "qBittorrent 4.6.7", "qBittorrent 4.6.5", "uTorrent 3.6.0", "Transmission 4.1.5", "Transmission 4.1.3", "Transmission 4.0.6",
         "Deluge 2.2.0", "Deluge 2.2.0 (libtorrent 1.2.19)", "Deluge 2.1.1", "BitTorrent 7.11.0 (47255)",
     ];
 
     private static void Catalogue()
     {
-        Require(ClientCatalog.DefaultFamily == "qBittorrent" && ClientCatalog.DefaultVersion == "5.2.4", "Unexpected built-in default.");
+        Require(ClientCatalog.DefaultFamily == "qBittorrent" && ClientCatalog.DefaultVersion == "5.3.1", "Unexpected built-in default.");
         string[] actual = ClientCatalog.Families.SelectMany(family => family.Versions.Select(version => family.Name + " " + version)).ToArray();
         Require(actual.SequenceEqual(ExpectedCatalogue), "Unexpected built-in catalogue: " + string.Join(", ", actual));
-        Require(!ClientCatalog.TryCreate("missing", "0", out ClientProfile fallback), "Unknown profile reported present.");
-        Require(fallback.Name == "qBittorrent 5.2.4", "Unknown profile did not use the default.");
+        Require(!ClientCatalog.TryFind("missing", "0", out ClientProfileDefinition fallback), "Unknown profile reported present.");
+        Require(fallback.Name == "qBittorrent 5.3.1", "Unknown profile did not use the default.");
         Require(ClientCatalog.Resolve("uTorrent", "3.5.5") == ("uTorrent", "3.6.0", ProfileResolution.SameFamily), "Retired uTorrent must move to the current uTorrent.");
         Require(ClientCatalog.Resolve("BitTorrent", "7.10.3 (44429)") == ("BitTorrent", "7.11.0 (47255)", ProfileResolution.SameFamily), "Retired BitTorrent must stay BitTorrent.");
         Require(ClientCatalog.Resolve("Vuze", "5.7.6.0").Resolution == ProfileResolution.Default, "An unknown family uses the default.");
@@ -101,20 +96,19 @@ internal static class ProfileSelfTest
 
     private static void EncodingRoundTrips()
     {
-        RandomStringGenerator generator = new();
         string input = new(Enumerable.Range(0, 256).Select(value => (char)value).ToArray());
         foreach (string policy in new[] { ClientEncoding.LibtorrentUnreserved, ClientEncoding.Rfc3986Unreserved, string.Empty, "-", ".-*_" })
         foreach (bool upper in new[] { false, true })
-            Require(Decode(generator.UrlEncode(input, upper, policy)).SequenceEqual(Encoding.Latin1.GetBytes(input)), "Percent encoding lost a byte.");
+            Require(Decode(ClientEncoding.Escape(input, upper, policy)).SequenceEqual(Encoding.Latin1.GetBytes(input)), "Percent encoding lost a byte.");
         string punctuation = "-_.!~*()";
-        Require(generator.UrlEncode(punctuation, false, ClientEncoding.UnreservedFor(ClientUrlEncoding.Libtorrent)) == punctuation, "libtorrent safe punctuation changed.");
-        Require(generator.UrlEncode(punctuation, true, ClientEncoding.UnreservedFor(ClientUrlEncoding.Rfc3986)) == "-_.%21~%2A%28%29", "RFC3986 punctuation mismatch.");
-        Require(generator.UrlEncode(punctuation, false, ClientEncoding.UnreservedFor(ClientUrlEncoding.Alphanumeric)) == "%2d%5f%2e%21%7e%2a%28%29", "Alphanumeric policy mismatch.");
+        Require(ClientEncoding.Escape(punctuation, false, ClientEncoding.LibtorrentUnreserved) == punctuation, "libtorrent safe punctuation changed.");
+        Require(ClientEncoding.Escape(punctuation, true, ClientEncoding.Rfc3986Unreserved) == "-_.%21~%2A%28%29", "RFC3986 punctuation mismatch.");
+        Require(ClientEncoding.Escape(punctuation, false, string.Empty) == "%2d%5f%2e%21%7e%2a%28%29", "Alphanumeric policy mismatch.");
     }
 
     private static void Transmission()
     {
-        foreach (string version in new[] { "4.1.3", "4.0.6" })
+        foreach (string version in new[] { "4.1.5", "4.1.3", "4.0.6" })
         {
             for (int iteration = 0; iteration < 64; iteration++)
             {
@@ -130,16 +124,17 @@ internal static class ProfileSelfTest
             Require(sample.Headers == "Host: {host}\r\nUser-Agent: Transmission/" + version + "\r\nAccept: */*\r\nAccept-Encoding: deflate, gzip\r\n",
                 "Transmission must send libcurl's header order without a Connection header.");
             Require(sample.PortRanges.Count == 1 && sample.PortRanges[0] == new PortRange(51413, 51413), "Transmission listens on 51413 by default.");
-            Require(sample.GlobalAddresses == (version == "4.1.3" ? GlobalAddressMode.Always : GlobalAddressMode.None), "Transmission address parameters differ.");
+            Require(sample.GlobalAddresses == (version != "4.0.6" ? GlobalAddressMode.Always : GlobalAddressMode.None), "Transmission address parameters differ.");
         }
     }
 
     private static void Libtorrent()
     {
         const string expectedAlphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-_.!~*()";
-        Require(RandomStringGenerator.LibtorrentAlphabet == expectedAlphabet, "libtorrent generator excludes expected punctuation.");
+        Require(ClientIdentity.LibtorrentAlphabet == expectedAlphabet, "libtorrent generator excludes expected punctuation.");
         foreach ((string family, string version, string prefix, string agent, bool v2) in new[]
         {
+            ("qBittorrent", "5.3.1", "-qB5310-", "qBittorrent/5.3.1", true),
             ("qBittorrent", "5.2.4", "-qB5240-", "qBittorrent/5.2.4", true),
             ("Deluge", "2.2.0", "-DE220s-", "Deluge/2.2.0 libtorrent/2.0.7.0", true),
             ("Deluge", "2.2.0 (libtorrent 1.2.19)", "-DE220s-", "Deluge/2.2.0 libtorrent/1.2.19.0", false),
@@ -152,16 +147,16 @@ internal static class ProfileSelfTest
             Require(profile.SupportsV2 == v2, "v2 capability must follow the libtorrent branch of " + profile.Name);
             Require(profile.GlobalAddresses == GlobalAddressMode.PrivateTorrents, "libtorrent lists its public addresses for private torrents.");
         }
-        Throws(() => new RandomStringGenerator().UrlEncode("€", false, ClientEncoding.LibtorrentUnreserved), "Unicode replacement must not alter identity bytes.");
-        Require(new RandomStringGenerator().GenerateBytes(3, 255, 256) == "ÿÿÿ", "Maximum random byte cannot be produced.");
-        Require(new RandomStringGenerator().GenerateBytes(3, 0, 1) == "\0\0\0", "Minimum random byte cannot be produced.");
+        Throws(() => ClientEncoding.Escape("€", false, ClientEncoding.LibtorrentUnreserved), "Unicode replacement must not alter identity bytes.");
+        Require(ClientIdentity.RandomBytes(3, 255, 255) == "ÿÿÿ", "Maximum random byte cannot be produced.");
+        Require(ClientIdentity.RandomBytes(3, 0, 0) == "\0\0\0", "Minimum random byte cannot be produced.");
     }
 
     private static void PortRanges()
     {
         foreach ((string family, string version, int minimum, int maximum) in new[]
         {
-            ("qBittorrent", "5.2.4", 1024, 65535), ("uTorrent", "3.6.0", 10000, 64999), ("Transmission", "4.1.3", 51413, 51413),
+            ("qBittorrent", "5.3.1", 1024, 65535), ("uTorrent", "3.6.0", 10000, 64999), ("Transmission", "4.1.5", 51413, 51413),
             ("Deluge", "2.2.0", 49152, 65524), ("BitTorrent", "7.11.0 (47255)", 10000, 64999),
         })
         {
@@ -245,7 +240,7 @@ internal static class ProfileSelfTest
             {"format":1,"default":"Example 1.0","clients":[
               {"family":"qBittorrent","version":"5.2.4","numWant":0},
               {"family":"Example","version":"1.0","base":"qBittorrent 5.2.4","peerIdPrefixHex":"2D4558313030302D",
-               "headers":["Host: {host}","User-Agent: Example/1.0","Accept-Encoding: gzip, deflate;q=0.8, br, identity"],
+               "headers":["Host: {host}","User-Agent: Example/1.0","Accept-Encoding: gzip, deflate;q=0.8, br, zstd, identity"],
                "keyUpperCase":false,"keyRefreshSeconds":120,"unreserved":"-.","portRanges":"20000-20009",
                "globalAddresses":"none","handshakeReservedHex":"0000000000100004","extensionStyle":"transmission",
                "extensionClient":"Example 1.0","extensionRequestQueue":64,"encryptionPrefersRc4":true},
@@ -278,6 +273,7 @@ internal static class ProfileSelfTest
             "\"headers\":[\"Host: {host}\",\"Host: {host}\",\"User-Agent: Test\"]",
             "\"headers\":[\"Host: {host}\",\"User-Agent: Test\\r\\nInjected: yes\"]",
             "\"headers\":[\"Host: {host}\",\"User-Agent: Test\",\"Content-Length: 0\"]",
+            "\"headers\":[\"Host: {host}\",\"\",\"User-Agent: Test\"]",
             "\"headers\":[\"Host: {host}\",\"User-Agent: Test\",\"Accept-Encoding: unsupported\"]",
             "\"query\":\"info_hash={unknown}\"", "\"base\":\"No such profile\"",
             "\"unreserved\":\"-/\"", "\"unreserved\":\"--\"", "\"urlEncoding\":\"rfc3986\",\"unreserved\":\"-\"",
@@ -333,10 +329,13 @@ internal static class ProfileSelfTest
             output.Append("### ").Append(profile.Name).Append('\n');
             foreach ((string eventName, string numWant) in new[] { ("started", profile.DefNumWant.ToString(System.Globalization.CultureInfo.InvariantCulture)), ("stopped", "0") })
             {
-                string url = RatioEngine.BuildAnnounceUrl(profile, "https://tracker.example:2710/a%2Fb/announce.php?passkey=x%2Fy", infoHash, peerId, "6881",
-                    eventName, 1, 2, 3, key, numWant, eventName == "stopped" ? "opaque&id" : string.Empty, []);
-                Require(TrackerClient.TryParseUrl(url, out _, out string host, out int port, out string target), "Fixture URL must parse.");
-                output.Append(TrackerClient.BuildRequest(target, TrackerClient.Authority(host, port, 443), profile).Replace("\r\n", "\\r\\n\n"));
+                string url = TrackerUrl.Announce("https://tracker.example:2710/a%2Fb/announce.php?passkey=x%2Fy", profile, new AnnounceParameters
+                {
+                    InfoHash = infoHash, PeerId = peerId, Port = "6881", Event = eventName, Uploaded = 1, Downloaded = 2, Left = 3,
+                    Key = key, NumWant = numWant, TrackerId = eventName == "stopped" ? "opaque&id" : string.Empty,
+                });
+                Require(TrackerUrl.TryParse(url, out _, out string host, out int port, out string target), "Fixture URL must parse.");
+                output.Append(TrackerClient.BuildRequest(target, TrackerUrl.Authority(host, port, 443), profile).Replace("\r\n", "\\r\\n\n"));
             }
             PeerWireDefinition wire = profile.PeerWire;
             output.Append("reserved ").Append(Convert.ToHexString(wire.Reserved.AsSpan())).Append('\n');
